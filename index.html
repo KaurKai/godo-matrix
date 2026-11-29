@@ -3286,10 +3286,10 @@ async function openShipmentModal(orderId){
     const vatDefault = full.vatEnabled ? (parseFloat(full.vatRate)||0) : 0;
     const s = {
       id:crypto.randomUUID(), orderId, orderNo:full.quoteNo||'',
-      customer:{ name:upperCompanyName(cu.name||''), taxOffice:cu.taxOffice||'', taxNo:cu.taxNo||'', address:cu.address||'', contactName:cu.contactName||'', phone:cu.contactPhone||'' },
+      customer:{ customerId:cu.customerId||q.customerId||null, name:upperCompanyName(cu.name||''), taxOffice:cu.taxOffice||'', taxNo:cu.taxNo||'', address:cu.address||'', contactName:cu.contactName||'', phone:cu.contactPhone||'' },
       currency:full.currency||'€', date:ov.querySelector('#sl-date').value||todayStr(), irsaliyeNo:nextShipmentIrsaliyeNo(), irsaliyeNote:ov.querySelector('#sl-note').value.trim(),
       vatEnabled:!!full.vatEnabled,
-      officialIrsaliyeNo:ov.querySelector('#sl-official').value.trim(), lines:out, termDays:q.paymentTermDays||full.paymentTermDays||'',
+      officialIrsaliyeNo:ov.querySelector('#sl-official').value.trim(), lines:out, termDays:q.paymentTermDays||full.paymentTermDays||((customers.find(x=>x.id===(cu.customerId||q.customerId))||{}).paymentTermDays)||'',
       vatDefault, vatRate:'', invoiceNo:'', invoiceDate:'', dueDateOverride:'', payments:[]
     };
     shipments.push(s); applyShipmentStock(s);
@@ -7969,6 +7969,7 @@ if(activeTab==='edocuments'){ attachEDocumentHandlers(); }
         quote.customer.address = cust.address;
         quote.customer.taxOffice = cust.taxOffice;
         quote.customer.taxNo = cust.taxNo;
+        if(cust.paymentTermDays && !quote.paymentTermDays){ quote.paymentTermDays = String(cust.paymentTermDays); }
         quote.customer.contactId = null; quote.customer.contactName=''; quote.customer.contactPhone=''; quote.customer.contactEmail='';
         applyCustomerDefaultsToQuote(cust);
       } else {
@@ -8482,6 +8483,7 @@ function customerEditHtml(){
     </div>
     <div class="grid2">
       <div class="field"><label>Ülke</label><input id="cu-country" value="${escapeAttr(c.country||'')}"></div>
+      <div class="field"><label>Ödeme vadesi (gün)</label><input id="cu-term" type="number" min="0" step="1" value="${escapeAttr(String(c.paymentTermDays||''))}" placeholder="örn. 30 — sipariş ve faturaya otomatik gelir"></div>
     </div>
     <div class="field">
       <label>Etiketler</label>
@@ -8527,6 +8529,7 @@ function attachCustomerEditHandlers(overlay){
   overlay.querySelector('#cu-industry').oninput = e=>c.industry=e.target.value;
   overlay.querySelector('#cu-city').oninput = e=>c.city=e.target.value;
   overlay.querySelector('#cu-district').oninput = e=>c.district=e.target.value;
+  overlay.querySelector('#cu-term').oninput = e=>c.paymentTermDays=e.target.value.trim();
   overlay.querySelector('#cu-country').oninput = e=>c.country=e.target.value;
   overlay.querySelector('#cu-payTpl').onchange = e=>c.defaultPaymentTplId=e.target.value;
   overlay.querySelector('#cu-delTpl').onchange = e=>c.defaultDeliveryTplId=e.target.value;
