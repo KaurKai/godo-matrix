@@ -3672,6 +3672,7 @@ function openGoodsReceiptModal(poId){
   const setAll = on=>{ ov.querySelectorAll('tbody tr').forEach(tr=>{ const l = lines[+tr.dataset.i]; tr.querySelector('.gr-on').checked = on; tr.querySelector('.gr-qty').value = on ? (l.ordered - l.got) : 0; }); grSum(); };
   ov.querySelector('#gr-all').onclick = ()=>setAll(true); ov.querySelector('#gr-none').onclick = ()=>setAll(false); grSum();
   ov.querySelector('#gr-save').onclick = async ()=>{
+    const saveBtn = ov.querySelector('#gr-save'); if(saveBtn.disabled) return;   // çift tıklama → mükerrer mal kabul olmasın
     const recLines = [];
     for(const tr of ov.querySelectorAll('tbody tr')){
       const l = lines[+tr.dataset.i]; const qty = parseFloat(tr.querySelector('.gr-qty').value);
@@ -3680,6 +3681,7 @@ function openGoodsReceiptModal(poId){
       recLines.push({ poItemId:l.it.id, qty });
     }
     if(!recLines.length){ alert('Gelen kalem seçilmedi. Gelen kalemleri işaretle ya da “Tümü geldi”ye bas.'); return; }
+    saveBtn.disabled = true; saveBtn.textContent = 'Kaydediliyor…';
     const receipt = { id:crypto.randomUUID(), date:ov.querySelector('#gr-date').value||todayStr(), irsaliyeNo:ov.querySelector('#gr-no').value.trim(), lines:recLines, createdAt:new Date().toISOString() };
     po.receipts = (po.receipts||[]).concat([receipt]);
     recLines.forEach(rl=>{
