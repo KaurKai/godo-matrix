@@ -2053,18 +2053,21 @@ function orderProgressHtml(q){
   const part = (lbl, v)=>`<span style="color:${v>=N-1e-9?'var(--ink)':v>0?'#8a5a00':'var(--gray-300)'};">${lbl} ${fmtQty(Math.min(v,N))}/${fmtQty(N)}</span>`;
   return `<div class="mono" style="font-size:10px;margin-top:6px;display:flex;gap:8px;flex-wrap:wrap;">${a.purchased>0?part('Gelen',a.received):''}${part('Sevk',a.shippedQty)}${part('Fatura',a.invoicedQty)}</div>`;
 }
+let partialInv = {};
 function renderQuotesKanban(rows){
   return `
   <div class="kanban-board">
+    ${(()=>{ partialInv = {}; rows.forEach(q=>{ if(q.status!=='Siparişe Dönüştü') return; try{ const inv = shipsOf(q.id).filter(shipIsInvoiced); if(inv.length) partialInv[q.id] = { net:inv.reduce((t,s)=>t+shipNet(s),0), nos:[...new Set(inv.map(s=>s.invoiceNo).filter(Boolean))] }; }catch(e){} }); return ''; })()}
     ${PIPE_COLS.map(c=>{
       const col = rows.filter(q=>c.has.includes(q.status||'Taslak')).sort((a,b)=>(b.date||'').localeCompare(a.date||''));
-      const colSum = col.reduce((s,q)=>s+(q.total||0),0);
+      const partials = c.key==='Fatura Kesildi' ? rows.filter(q=>partialInv[q.id]).sort((a,b)=>(b.date||'').localeCompare(a.date||'')) : [];
+      const colSum = col.reduce((s,q)=>s+(q.total||0)-(c.key==='Siparişe Dönüştü'&&partialInv[q.id]?partialInv[q.id].net:0),0) + partials.reduce((s,q)=>s+partialInv[q.id].net,0);
       const curr = (col[0]&&col[0].currency) || '€';
       return `
       <div class="kanban-col" data-status="${c.key}">
         <div class="kanban-col-head">
           <span>${c.label}</span>
-          <span class="mono" style="color:var(--gray-300);">${col.length}</span>
+          <span class="mono" style="color:var(--gray-300);">${col.length+partials.length}</span>
         </div>
         <div class="kanban-col-sum">${curr} ${fmt(colSum)}</div>
         <div class="kanban-col-body" data-status="${c.key}">
@@ -2075,7 +2078,17 @@ function renderQuotesKanban(rows){
                 <span class="kc-drag-handle" title="Sürükle">⠿</span>
               </div>
               <div class="kc-meta">${escapeHtml(q.quoteNo||'')}${q.version>1?' · v'+q.version:''}</div>
-              <div class="kc-total mono">${q.currency||'€'} ${fmt(q.total)}</div>${isOrderStatus(q.status)?orderProgressHtml(q):''}
+              <div class="kc-total mono">${q.currency||'€'} ${fmt(q.total)}</div>${partialInv[q.id]?`<div class="mono" style="font-size:10.5px;margin-top:4px;color:var(--gray-500);">Faturalanan ${q.currency||'€'} ${fmt(partialInv[q.id].net)} · Kalan ${q.currency||'€'} ${fmt(Math.max(0,(q.total||0)-partialInv[q.id].net))}</div>`:''}${isOrderStatus(q.status)?orderProgressHtml(q):''}
+            </div>`).join('')}
+          ${partials.map(q=>`
+            <div class="kanban-card kc-partial" data-id="${q.id}" style="border-style:dashed;cursor:pointer;">
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                <div class="kc-cust">${escapeHtml(upperCompanyName(q.customerName||'İsimsiz Müşteri'))}</div>
+                <span class="mono" style="font-size:9.5px;letter-spacing:.06em;color:#8a5a00;white-space:nowrap;">KISMİ FATURA</span>
+              </div>
+              <div class="kc-meta">${escapeHtml(q.quoteNo||'')} · sipariş ${q.currency||'€'} ${fmt(q.total)}</div>
+              <div class="kc-total mono">${q.currency||'€'} ${fmt(partialInv[q.id].net)}</div>
+              <div class="mono" style="font-size:10px;margin-top:4px;color:var(--gray-500);">${partialInv[q.id].nos.map(n=>escapeHtml(n)).join(', ')}</div>
             </div>`).join('')}
         </div>
       </div>`;

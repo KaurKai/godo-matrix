@@ -182,7 +182,7 @@ Deno.serve(async (req) => {
       const id = str(body.documentId, 64); if (!id) return reply({ ok: false, error: "documentId gerekli." }, 400, origin);
       const { data: doc } = await admin.from("e_documents").select("id,direction,document_type,provider_document_id,document_number,status,payload_snapshot,provider_metadata").eq("user_id", userId).eq("id", id).maybeSingle();
       if (!doc || !doc.provider_document_id) return reply({ ok: false, error: "Bu kayıt için Nilvera belgesi yok (henüz gönderilmemiş olabilir)." }, 404, origin);
-      let path: string; try { path = docPath(doc, action); } catch (e) { return reply({ ok: false, error: (e as Error).message }, 400, origin); }
+      let path: string; try { path = docPath(doc, action === "view" ? "html" : "pdf"); } catch (e) { return reply({ ok: false, error: (e as Error).message }, 400, origin); }
       try {
         if (action === "view") {
           const html = await nilvera(path, "text/html,application/xhtml+xml");
