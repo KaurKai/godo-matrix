@@ -1437,8 +1437,12 @@ function flashSaved(){
 function scheduleSave(){ clearTimeout(saveTimer); saveTimer = setTimeout(persistQuote, 700); }
 function nextQuoteNo(){
   const year = new Date().getFullYear();
-  const count = quotesIndex.filter(q=>q.quoteNo && q.quoteNo.includes(String(year))).length + 1;
-  return `GODO-${year}-${String(count).padStart(3,'0')}`;
+  // Sayı = bu yılın en büyük numarası + 1 (silinen teklif yüzünden numara tekrar kullanılmasın)
+  const re = new RegExp('^GODO-'+year+'-(\\d+)$');
+  let max = 0;
+  quotesIndex.forEach(q=>{ const m = re.exec(String(q.quoteNo||'').trim()); if(m) max = Math.max(max, parseInt(m[1],10)); });
+  (Array.isArray(trash)?trash:[]).forEach(t=>{ const m = re.exec(String((t&&(t.quoteNo||(t.data&&t.data.quoteNo)))||'').trim()); if(m) max = Math.max(max, parseInt(m[1],10)); });
+  return `GODO-${year}-${String(max+1).padStart(3,'0')}`;
 }
 
 /* ---------------- CALC ---------------- */
