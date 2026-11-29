@@ -910,11 +910,18 @@ let syncFailed = false;
 const KV_TTL_MS = 5*60*1000;
 const kvCache = new Map();          // anahtar → { value, at }
 let kvFullAt = 0;                   // son tam yüklemenin zamanı
+const kvVer = new Map();            // anahtar → sunucudaki updated_at (eşzamanlı yazımı yakalamak için)
+let kvConflictShown = false;
+function handleKvConflict(key){
+  if(kvConflictShown) return; kvConflictShown = true;
+  alert('Matrix verisi başka bir yerde güncellenmiş (başka sekme/cihaz ya da arka planda yapılan bir düzeltme).\n\nSon işlemin, o güncellemenin üzerine yazmasın diye KAYDEDİLMEDİ. Sayfa yenilenecek; işlemi tekrar yap.\n\n('+key+')');
+  location.reload();
+}
 async function prefetchAllKV(){
-  const { data, error } = await sb.from('kv_store').select('key,value').eq('user_id', currentUser.id);
+  const { data, error } = await sb.from('kv_store').select('key,value,updated_at').eq('user_id', currentUser.id);
   if(error) throw error;
-  const now = Date.now(); kvCache.clear();
-  (data||[]).forEach(r=>{ kvCache.set(r.key, { value:r.value, at:now }); try{ localStorage.setItem('godo::'+r.key, r.value); }catch(e){} });
+  const now = Date.now(); kvCache.clear(); kvVer.clear();
+  (data||[]).forEach(r=>{ kvCache.set(r.key, { value:r.value, at:now }); kvVer.set(r.key, r.updated_at); try{ localStorage.setItem('godo::'+r.key, r.value); }catch(e){} });
   kvFullAt = now;
   return (data||[]).length;
 }
@@ -923,9 +930,9 @@ async function sbGet(key){
   if(hit && now - hit.at < KV_TTL_MS) return { key, value:hit.value, shared:false };
   if(!hit && kvFullAt && now - kvFullAt < KV_TTL_MS) return null;          // tam yüklemede yoktu → sunucuda da yok, istek atma
   try{
-    const { data, error } = await sb.from('kv_store').select('value').eq('user_id', currentUser.id).eq('key', key).maybeSingle();
+    const { data, error } = await sb.from('kv_store').select('value,updated_at').eq('user_id', currentUser.id).eq('key', key).maybeSingle();
     if(error) throw error;
-    if(data){ try{ localStorage.setItem('godo::'+key, data.value); }catch(e){} kvCache.set(key, { value:data.value, at:Date.now() }); return { key, value:data.value, shared:false }; }
+    if(data){ kvVer.set(key, data.updated_at); try{ localStorage.setItem('godo::'+key, data.value); }catch(e){} kvCache.set(key, { value:data.value, at:Date.now() }); return { key, value:data.value, shared:false }; }
     kvCache.delete(key);
     return null;
   }catch(e){
@@ -934,15 +941,39 @@ async function sbGet(key){
     return v!==null ? { key, value:v, shared:false } : null;
   }
 }
-async function sbSet(key, value){
+const kvWriteChain = new Map();      // aynı anahtara yazımlar sırayla gitsin (sürüm kontrolü yanlış alarm vermesin)
+function sbSet(key, value){
+  const prev = kvWriteChain.get(key) || Promise.resolve();
+  const next = prev.catch(()=>{}).then(()=>sbSetNow(key, value));
+  kvWriteChain.set(key, next);
+  return next;
+}
+async function sbSetNow(key, value){
   kvCache.set(key, { value, at:Date.now() });
   try{ localStorage.setItem('godo::'+key, value); }catch(e){}
   try{
-    const { error } = await sb.from('kv_store').upsert(
-      { user_id: currentUser.id, key, value },
-      { onConflict: 'user_id,key' }
-    );
-    if(error) throw error;
+    const ver = kvVer.get(key);
+    let wrote = false;
+    if(ver){
+      // Yalnız sunucudaki sürüm bizim okuduğumuz sürümse yaz; değilse başkası değiştirmiştir → üzerine yazma
+      const { data, error } = await sb.from('kv_store').update({ value }).eq('user_id', currentUser.id).eq('key', key).eq('updated_at', ver).select('updated_at');
+      if(error) throw error;
+      if(data && data.length){ kvVer.set(key, data[0].updated_at); wrote = true; }
+      else {
+        const { data:row, error:e2 } = await sb.from('kv_store').select('value,updated_at').eq('user_id', currentUser.id).eq('key', key).maybeSingle();
+        if(e2) throw e2;
+        if(row && row.value === value){ kvVer.set(key, row.updated_at); wrote = true; }
+        else if(row){ handleKvConflict(key); return { key, value, conflict:true }; }
+      }
+    }
+    if(!wrote){
+      const { data, error } = await sb.from('kv_store').upsert(
+        { user_id: currentUser.id, key, value },
+        { onConflict: 'user_id,key' }
+      ).select('updated_at');
+      if(error) throw error;
+      if(data && data.length) kvVer.set(key, data[0].updated_at);
+    }
     syncFailed = false;
   }catch(e){
     syncFailed = true;
