@@ -685,6 +685,7 @@ function emptyQuote(){
     customer: { customerId:null, name:"", address:"", taxOffice:"", taxNo:"", contactId:null, contactName:"", contactPhone:"", contactEmail:"" },
     items: [ blankItem() ],
     customerSasNo: "",
+    customerSasDate: "",
     vatEnabled: false,
     vatRate: 20,
     terms: { ...defaultTerms },
@@ -1322,7 +1323,7 @@ async function persistQuote(){
   await stSet('godo:quote:'+quote.id, JSON.stringify(quote));
   const total = computeTotals(quote).grand;
   const existingIdx = quotesIndex.findIndex(q=>q.id===quote.id);
-  const entry = { id: quote.id, rootId: quote.rootId, version: quote.version||1, quoteNo: quote.quoteNo, customerName: quote.customer.name || "İsimsiz Müşteri", customerId: quote.customer.customerId||null, date: quote.date, total, currency: quote.currency, status: quote.status, orderStatus: quote.orderStatus||"", lossReason: quote.lossReason||"", irsaliyeNo: quote.irsaliyeNo||"", invoiceNo: quote.invoiceNo||"", paymentStatus: quote.paymentStatus||"", paidAmount: quote.paidAmount||"", paymentDueDate: quote.paymentDueDate||"", paymentTermDays: quote.paymentTermDays||"", qtyTotal: (quote.items||[]).filter(it=>it.code||it.desc).reduce((s,it)=>s+(parseFloat(it.qty)||0),0), sourceThreadId: quote.sourceEmail&&quote.sourceEmail.threadId||null, sourceMessageId: quote.sourceEmail&&quote.sourceEmail.messageId||null, customerSasNo:String(quote.customerSasNo||"").trim(), vatEnabled:!!quote.vatEnabled, vatRate:Number(quote.vatRate)||0 };
+  const entry = { id: quote.id, rootId: quote.rootId, version: quote.version||1, quoteNo: quote.quoteNo, customerName: quote.customer.name || "İsimsiz Müşteri", customerId: quote.customer.customerId||null, date: quote.date, total, currency: quote.currency, status: quote.status, orderStatus: quote.orderStatus||"", lossReason: quote.lossReason||"", irsaliyeNo: quote.irsaliyeNo||"", invoiceNo: quote.invoiceNo||"", paymentStatus: quote.paymentStatus||"", paidAmount: quote.paidAmount||"", paymentDueDate: quote.paymentDueDate||"", paymentTermDays: quote.paymentTermDays||"", qtyTotal: (quote.items||[]).filter(it=>it.code||it.desc).reduce((s,it)=>s+(parseFloat(it.qty)||0),0), sourceThreadId: quote.sourceEmail&&quote.sourceEmail.threadId||null, sourceMessageId: quote.sourceEmail&&quote.sourceEmail.messageId||null, customerSasNo:String(quote.customerSasNo||"").trim(),customerSasDate:String(quote.customerSasDate||""), vatEnabled:!!quote.vatEnabled, vatRate:Number(quote.vatRate)||0 };
   if(existingIdx >= 0) quotesIndex[existingIdx] = entry; else quotesIndex.unshift(entry);
   await saveIndex();
   flashSaved();
@@ -1974,7 +1975,7 @@ async function createQuoteFromIntake(index,opts){
   draft.items=productMatches.length?productMatches.map(({product:p,qty})=>({ id:crypto.randomUUID(),productId:p.id,code:p.code,desc:p.desc,delivery:p.delivery||'',qty,listPrice:p.listPrice||'',buyDiscount:p.buyDiscount||'',discount:p.discount||'',unitPrice:'',useCalc:!!p.listPrice })): [blankItem()];
   draft.sourceEmail={threadId:item.threadId,messageId:item.messageId,from:item.from,fromEmail:item.fromEmail,subject:item.subject,date:item.date,attachments:item.attachments||[]};
   const total=computeTotals(draft).grand;
-  const entry={id:draft.id,rootId:draft.rootId,version:draft.version||1,quoteNo:draft.quoteNo,customerName:draft.customer.name||'İsimsiz Müşteri',customerId:draft.customer.customerId||null,date:draft.date,total,currency:draft.currency,status:draft.status,orderStatus:draft.orderStatus||'',lossReason:draft.lossReason||'',irsaliyeNo:draft.irsaliyeNo||'',invoiceNo:draft.invoiceNo||'',paymentStatus:draft.paymentStatus||'',paidAmount:draft.paidAmount||'',paymentDueDate:draft.paymentDueDate||'',paymentTermDays:draft.paymentTermDays||'',qtyTotal:draft.items.filter(it=>it.code||it.desc).reduce((s,it)=>s+(parseFloat(it.qty)||0),0),sourceThreadId:item.threadId||null,sourceMessageId:item.messageId||null,customerSasNo:String(draft.customerSasNo||'').trim(),vatEnabled:!!draft.vatEnabled,vatRate:Number(draft.vatRate)||0};
+  const entry={id:draft.id,rootId:draft.rootId,version:draft.version||1,quoteNo:draft.quoteNo,customerName:draft.customer.name||'İsimsiz Müşteri',customerId:draft.customer.customerId||null,date:draft.date,total,currency:draft.currency,status:draft.status,orderStatus:draft.orderStatus||'',lossReason:draft.lossReason||'',irsaliyeNo:draft.irsaliyeNo||'',invoiceNo:draft.invoiceNo||'',paymentStatus:draft.paymentStatus||'',paidAmount:draft.paidAmount||'',paymentDueDate:draft.paymentDueDate||'',paymentTermDays:draft.paymentTermDays||'',qtyTotal:draft.items.filter(it=>it.code||it.desc).reduce((s,it)=>s+(parseFloat(it.qty)||0),0),sourceThreadId:item.threadId||null,sourceMessageId:item.messageId||null,customerSasNo:String(draft.customerSasNo||'').trim(),customerSasDate:String(draft.customerSasDate||''),vatEnabled:!!draft.vatEnabled,vatRate:Number(draft.vatRate)||0};
   await stSet('godo:quote:'+draft.id,JSON.stringify(draft));
   quotesIndex.unshift(entry); await saveIndex();
   item.status='quote-created'; item.quoteId=draft.id; await saveGmailIntake();
@@ -3533,7 +3534,7 @@ function renderOrdersPage(){
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;">
           <div style="cursor:pointer;" data-open="${q.id}">
             <div class="dqr-cust">${escapeHtml(upperCompanyName(q.customerName||'İsimsiz Müşteri'))}</div>
-            <div class="dqr-meta">${escapeHtml(q.quoteNo||'')}${q.version>1?' · v'+q.version:''} · ${escapeHtml(q.date||'')}${q.customerSasNo?' · Müşteri SAS '+escapeHtml(q.customerSasNo):''}${q.paymentTermDays?' · Vade '+escapeHtml(String(q.paymentTermDays))+' gün':''}</div>
+            <div class="dqr-meta">${escapeHtml(q.quoteNo||'')}${q.version>1?' · v'+q.version:''} · ${escapeHtml(q.date||'')}${q.customerSasNo?' · Müşteri SAS '+escapeHtml(q.customerSasNo)+(q.customerSasDate?' ('+escapeHtml(String(q.customerSasDate).split('-').reverse().join('.'))+')':''):''}${q.paymentTermDays?' · Vade '+escapeHtml(String(q.paymentTermDays))+' gün':''}</div>
           </div>
           <div style="text-align:right;">
             <div class="mono dqr-total">${cur} ${fmt(q.total)}</div>
@@ -6927,6 +6928,7 @@ function renderInfo(){
         <select id="f-status">${STATUS_OPTIONS.map(s=>`<option value="${s}" ${quote.status===s?'selected':''}>${quoteStatusLabel(s)}</option>`).join('')}</select>
       </div>
       <div class="field" style="max-width:300px;"><label>Müşteri SAS / satın alma sipariş no</label><input id="f-customerSasNo" value="${escapeAttr(quote.customerSasNo||'')}" placeholder="Siparişe geçişte zorunlu"></div>
+      <div class="field" style="max-width:200px;"><label>Müşteri sipariş tarihi</label><input id="f-customerSasDate" type="date" value="${escapeAttr(quote.customerSasDate||'')}"></div>
       ${isOrderStatus(quote.status) ? `
       <div class="field" style="max-width:300px;"><label>Sipariş Aşaması (otomatik)</label>
         <div style="padding:9px 0;font-size:12.5px;">${(()=>{ const qi = quotesIndex.find(x=>x.id===quote.id); return qi ? escapeHtml(orderStage(qi).label) : 'Tedarik bekliyor'; })()}</div>
@@ -7518,11 +7520,12 @@ if(activeTab==='edocuments'){ attachEDocumentHandlers(); }
               const customerSasNo=String(full.customerSasNo||prompt('Müşterinin SAS / satın alma sipariş numarası:')||'').trim();
               if(!customerSasNo){alert('Siparişe çevirmek için müşteri SAS numarası gerekli.');draggedId=null;render();return;}
               full.customerSasNo=customerSasNo;
+              if(!full.customerSasDate) full.customerSasDate=todayStr();
             }
             full.status = newStatus;
             await stSet('godo:quote:'+draggedId, JSON.stringify(full));
             const idx = quotesIndex.findIndex(q=>q.id===draggedId);
-            if(idx>=0){ quotesIndex[idx].status = newStatus; quotesIndex[idx].customerSasNo=String(full.customerSasNo||'').trim(); quotesIndex[idx].vatEnabled=!!full.vatEnabled; quotesIndex[idx].vatRate=Number(full.vatRate)||0; }
+            if(idx>=0){ quotesIndex[idx].status = newStatus; quotesIndex[idx].customerSasNo=String(full.customerSasNo||'').trim(); quotesIndex[idx].customerSasDate=String(full.customerSasDate||''); quotesIndex[idx].vatEnabled=!!full.vatEnabled; quotesIndex[idx].vatRate=Number(full.vatRate)||0; }
             await saveIndex();
             if(quote.id===draggedId){ quote.status = newStatus; }
             await backfillOrderQty();
@@ -7935,7 +7938,7 @@ if(activeTab==='edocuments'){ attachEDocumentHandlers(); }
   }
 
   if(activeTab==='info'){
-    bind('f-quoteNo','quoteNo'); bind('f-date','date'); bind('f-validity','validityDays'); bind('f-paymentTermDays','paymentTermDays'); bind('f-customerSasNo','customerSasNo');
+    bind('f-quoteNo','quoteNo'); bind('f-date','date'); bind('f-validity','validityDays'); bind('f-paymentTermDays','paymentTermDays'); bind('f-customerSasNo','customerSasNo'); bind('f-customerSasDate','customerSasDate');
     document.getElementById('f-currency').onchange = e=>{ quote.currency=e.target.value; scheduleSave(); };
     document.getElementById('f-lang').onchange = e=>{ const kept = setQuoteLang(e.target.value); scheduleSave(); render(); notifyKeptTerms(kept); };
     document.getElementById('f-status').onchange = async e=>{
@@ -7943,6 +7946,7 @@ if(activeTab==='edocuments'){ attachEDocumentHandlers(); }
       if(e.target.value==='Reddedildi'){ const r=await askLossReason({customerName:quote.customer?.name,quoteNo:quote.quoteNo,currency:quote.currency,total:(quotesIndex.find(x=>x.id===quote.id)||{}).total}); if(!r){ e.target.value=prevStatus; return; } quote.lossReason=r.lossReason; quote.lossNote=r.lossNote; quote.lostAt=todayStr(); }
       if(e.target.value==='Fatura Kesildi'){ const g = canSetFaturaKesildi(quote.id); if(!g.ok){ alert(g.msg); e.target.value = prevStatus; return; } }
       if(e.target.value==='Siparişe Dönüştü'&&!String(quote.customerSasNo||'').trim()){ alert('Siparişe çevirmeden önce müşterinin SAS / satın alma sipariş numarasını gir.'); e.target.value=prevStatus; document.getElementById('f-customerSasNo')?.focus(); return; }
+      if(e.target.value==='Siparişe Dönüştü' && !quote.customerSasDate) quote.customerSasDate = todayStr();
       quote.status = e.target.value;
       document.getElementById('statusIndicator').textContent = quoteStatusLabel(quote.status);
       if(quote.status==='Gönderildi' && prevStatus!=='Gönderildi') maybeCreateFollowupTask();
