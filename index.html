@@ -1640,7 +1640,7 @@ function navGroups(){
       { tab:'stock', label:'Stok', on: activeTab==='stock' },
       { tab:'products', label:'Ürünler', on: activeTab==='products' } ]},
     { key:'finans', label:'Finans', items:[
-      { tab:'edocuments', label:'e-Belgeler', on: activeTab==='edocuments' },
+      { tab:'edocuments', label:'e-Belgeler', on: activeTab==='edocuments', n: edocNavCount() },
       { tab:'invoices', label:'Faturalar', on: activeTab==='invoices' },
       { tab:'finance', label:'Alacak / Borç', on: activeTab==='finance' },
       { tab:'bank', label:'Banka Hareketleri', on: activeTab==='bank' },
@@ -4944,6 +4944,9 @@ function edocLatestSellRates(){
 function edocShipment(id){ return (shipments||[]).find(s=>String(s.id)===String(id)); }
 function edocActiveForShipment(id){
   return eDocumentRows.find(d=>d.direction==='outbound' && String(d.source_id)===String(id) && d.document_type!=='e_despatch' && !['failed','cancelled','rejected'].includes(d.status));
+}
+function edocNavCount(){
+  try{ return edocToInvoice().length + (Array.isArray(eDocumentRows)?eDocumentRows.filter(d=>d.direction==='inbound'&&['received','awaiting_response','response_uncertain'].includes(d.status)).length:0); }catch(e){ return 0; }
 }
 function edocToInvoice(){
   return edocCandidates().filter(s=>!shipIsInvoiced(s) && !edocActiveForShipment(s.id)).sort((a,b)=>String(a.date||'').localeCompare(String(b.date||'')));
