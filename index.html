@@ -896,11 +896,35 @@ let gmailIntakeTimer = null;
    hangi modda olduğunu bilmek zorunda değildir. */
 
 /* --- Supabase istemcisi --- */
+/* Oturum anahtarı (JWT) ~1 saatte dolar. Tarayıcı zamanlayıcısı uyursa ya da bilgisayar saati sunucudan geri
+   kalırsa istemci anahtarı hâlâ geçerli sanıp yenilemez ve sunucu 401 döner. Bu sarmalayıcı 401 gelince
+   anahtarı zorla yeniler ve isteği bir kez tekrarlar. clockSkewSec: bu cihaz saati − sunucu saati (sn). */
+let clockSkewSec = 0, forcedRefresh = null;
+function jwtClaims(t){ try{ const p=String(t).split('.')[1].replace(/-/g,'+').replace(/_/g,'/'); return JSON.parse(atob(p+'='.repeat((4-p.length%4)%4))); }catch(e){ return {}; } }
+function noteServerToken(tok){ const c=jwtClaims(tok); if(c.iat) clockSkewSec = Math.round(Date.now()/1000 - c.iat); }
+function forceRefreshToken(){
+  if(!forcedRefresh) forcedRefresh = (async()=>{
+    try{ const { data, error } = await sb.auth.refreshSession(); if(error || !data || !data.session) return null; noteServerToken(data.session.access_token); return data.session.access_token; }
+    catch(e){ return null; }
+  })().finally(()=>{ setTimeout(()=>{ forcedRefresh = null; }, 3000); });
+  return forcedRefresh;
+}
+async function authAwareFetch(input, init){
+  const res = await fetch(input, init);
+  const url = typeof input==='string' ? input : (input && input.url) || '';
+  if(res.status!==401 || !sb || url.includes('/auth/v1/')) return res;
+  const tok = await forceRefreshToken();
+  if(!tok) return res;
+  const h = new Headers((init && init.headers) || (input && input.headers) || {});
+  h.set('Authorization', 'Bearer '+tok);
+  return fetch(input, { ...(init||{}), headers:h });
+}
 const SUPABASE_URL = 'https://laopdoxuxvcwgcjghdim.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_1nISfnWk7beTCi0DDnquYA_IALD-58G';
 const sb = (typeof window.supabase !== 'undefined')
-  ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth:{ persistSession:true, autoRefreshToken:true, detectSessionInUrl:false, flowType:'pkce' } })
+  ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth:{ persistSession:true, autoRefreshToken:true, detectSessionInUrl:false, flowType:'pkce' }, global:{ fetch:(...a)=>authAwareFetch(...a) } })
   : null;
+if(sb) sb.auth.onAuthStateChange((ev, ses)=>{ if(ses && ses.access_token && ['TOKEN_REFRESHED','MFA_CHALLENGE_VERIFIED'].includes(ev)){ noteServerToken(ses.access_token); setTimeout(()=>{ try{ renderStorageBanner(); }catch(e){} }, 0); } });
 let currentUser = null;       // { id, email } — giriş yapan kullanıcı
 let pendingSync = [];         // ağ hatası sırasında biriken, gönderilemeyen yazımlar: {key, value|null(=delete)}
 let syncFailed = false;
@@ -1160,10 +1184,12 @@ function renderStorageBanner(){
   const el = document.getElementById('storageBanner');
   if(!el) return;
   if(storageMode==='supabase'){
+    const skewMin = Math.round(clockSkewSec/60);
+    const skewNote = Math.abs(clockSkewSec) > 120 ? `<div style="font-size:10.5px;color:#ffb84d;line-height:1.5;margin-bottom:10px;">⚠ Bilgisayar saati sunucudan ${Math.abs(skewMin)} dk ${skewMin<0?'geri':'ileri'}. Sistem Ayarları › Genel › Tarih ve Saat › "Saati otomatik ayarla"yı açın.</div>` : '';
     if(syncFailed){
-      el.innerHTML = `<div style="font-size:10.5px;color:#ffb84d;line-height:1.5;margin-bottom:10px;">⚠ Sunucuya ulaşılamıyor, değişiklikler bu cihazda bekletiliyor ve bağlantı dönünce otomatik gönderilecek.</div>`;
+      el.innerHTML = skewNote + `<div style="font-size:10.5px;color:#ffb84d;line-height:1.5;margin-bottom:10px;">⚠ Sunucuya ulaşılamıyor, değişiklikler bu cihazda bekletiliyor ve bağlantı dönünce otomatik gönderilecek.</div>`;
     } else {
-      el.innerHTML = '';
+      el.innerHTML = skewNote;
     }
     return;
   }
@@ -4866,7 +4892,8 @@ async function ensureFreshSession(){
     try{
       const { data } = await sb.auth.getSession();
       const ses = data && data.session; if(!ses) return;
-      if((ses.expires_at||0)*1000 - Date.now() < 120000) await sb.auth.refreshSession();
+      const serverNow = Date.now()/1000 - clockSkewSec;   // cihaz saati sapmasını düzelt
+      if((ses.expires_at||0) - serverNow < 180) await forceRefreshToken();
     }catch(e){}
   })().finally(()=>{ sessionRefreshing = null; });
   return sessionRefreshing;
