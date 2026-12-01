@@ -951,6 +951,7 @@ function sbSet(key, value){
 async function sbSetNow(key, value){
   kvCache.set(key, { value, at:Date.now() });
   try{ localStorage.setItem('godo::'+key, value); }catch(e){}
+  await ensureFreshSession();
   try{
     const ver = kvVer.get(key);
     let wrote = false;
@@ -1960,7 +1961,7 @@ async function refreshGmailIntake(){
   if(gmailIntakeBusy||storageMode!=='supabase'||!sb||!currentUser) return false;
   gmailIntakeBusy=true; gmailIntakeError=''; if(activeTab==='gmailInbox') render();
   try{
-    const {data,error}=await sb.functions.invoke('gmail-check',{body:{action:'scan'}});
+    const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('gmail-check',{body:{action:'scan'}});
     if(error) throw error;
     if(!data||!data.ok) throw new Error(data&&data.error||'Gmail kontrolü tamamlanamadı.');
     gmailIntake=data.items||[]; gmailIntakeCheckedAt=data.checkedAt||new Date().toISOString();
@@ -3829,7 +3830,7 @@ function normDateInput(s){
 }
 async function fetchTcmbRange(from, to){
   if(typeof sb === 'undefined' || !sb || !sb.functions) throw new Error('kur servisi kullanılamıyor (oturum yok)');
-  const { data, error } = await sb.functions.invoke('tcmb-rates', { body:{ from, to } });
+  const { data, error } = await (await ensureFreshSession(), sb.functions).invoke('tcmb-rates', { body:{ from, to } });
   if(error) throw new Error(error.message || 'kur servisi hatası');
   if(data && data.error) throw new Error(data.error);
   return { rates:data.rates||{}, missing:data.missing||[], skipped:data.skipped||[], failed:data.failed||[] };
@@ -4856,9 +4857,24 @@ function renderInvoicesPage(){
 }
 const EDOC_TYPE_LABEL = { e_invoice:'e-Fatura', e_archive_invoice:'e-Arşiv Fatura', e_despatch:'e-İrsaliye' };
 const EDOC_STATUS_LABEL = { draft:'Taslak', queued:'Kuyrukta', sending:'Gönderiliyor', submitted:'İletildi', received:'Geldi · yanıt bekliyor', awaiting_response:'Yanıt bekliyor', responding:'Yanıt gönderiliyor', response_uncertain:'Yanıt sonucu belirsiz', responded:'Yanıtlandı', accepted:'Kabul edildi', rejected:'Reddedildi', cancelled:'İptal', failed:'Hata' };
+// Sekme arka planda / bilgisayar uykudayken token yenileme zamanlayıcısı durabilir; süresi dolan token 401 verir.
+let sessionRefreshing = null;
+async function ensureFreshSession(){
+  if(!sb) return;
+  if(sessionRefreshing) return sessionRefreshing;
+  sessionRefreshing = (async()=>{
+    try{
+      const { data } = await sb.auth.getSession();
+      const ses = data && data.session; if(!ses) return;
+      if((ses.expires_at||0)*1000 - Date.now() < 120000) await sb.auth.refreshSession();
+    }catch(e){}
+  })().finally(()=>{ sessionRefreshing = null; });
+  return sessionRefreshing;
+}
 async function loadEDocumentCenter(opts={}){
   if(eDocumentBusy) return;
   eDocumentBusy=true; eDocumentError='';
+  await ensureFreshSession();
   if(activeTab==='edocuments') render();
   try{
     if(!sb) throw new Error('Supabase bağlantısı hazır değil.');
@@ -4885,7 +4901,7 @@ async function testEDocumentConnection(){
   if(eDocumentProbe.busy) return;
   eDocumentProbe={busy:true,result:null}; render();
   try{
-    const {data,error}=await sb.functions.invoke('edocument-gateway',{body:{action:'probe'}});
+    const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('edocument-gateway',{body:{action:'probe'}});
     if(error) throw error;
     eDocumentProbe={busy:false,result:data||{ok:false,connection:{code:'unknown'}}};
   }catch(err){
@@ -5216,11 +5232,11 @@ async function edocPrepareSelected(){
   const key='matrix:'+String(identity.data?.user?.id||'')+':'+String(shipment.id)+':'+type+':'+(hash>>>0).toString(16);
   eDocumentActionBusy=true;render();
   try{
-    const {data,error}=await sb.functions.invoke('edocument-gateway',{body:{action:'prepare',sourceId:String(shipment.id),documentType:type,idempotencyKey:key,invoiceProfile:profile,customerAlias,dispatch,invoiceOptions}});
+    const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('edocument-gateway',{body:{action:'prepare',sourceId:String(shipment.id),documentType:type,idempotencyKey:key,invoiceProfile:profile,customerAlias,dispatch,invoiceOptions}});
     if(error||!data?.ok)throw new Error(data?.error||error?.message||'Belge taslağı hazırlanamadı.');
     let doc=data.document,snapshot=data.preview||data.document?.payload_snapshot,html='';
     if(type!=='e_despatch'&&doc?.id){
-      const att=await sb.functions.invoke('einvoice-draft',{body:{action:'attach',documentId:doc.id}});
+      const att=await (await ensureFreshSession(), sb.functions).invoke('einvoice-draft',{body:{action:'attach',documentId:doc.id}});
       if(att.error||!att.data?.ok){await loadEDocumentCenter({force:true});throw new Error(att.data?.error||att.error?.message||'Nilvera önizlemesi hazırlanamadı.');}
       html=att.data.html;snapshot=att.data.snapshot||snapshot;doc={...doc,provider_metadata:att.data.provider_metadata,payload_snapshot:snapshot};
     }
@@ -5237,7 +5253,7 @@ async function edocSendPrepared(){
   eDocumentActionBusy=true;render();
   try{
     const viaDraft=!!(d.provider_metadata&&d.provider_metadata.remoteDraftUuid);
-    const {data,error}=await sb.functions.invoke(viaDraft?'einvoice-draft':'edocument-gateway',{body:{action:viaDraft?'send':'submit',documentId:d.id,confirmSend:true}});
+    const {data,error}=await (await ensureFreshSession(), sb.functions).invoke(viaDraft?'einvoice-draft':'edocument-gateway',{body:{action:viaDraft?'send':'submit',documentId:d.id,confirmSend:true}});
     if(error||!data?.ok)throw new Error(data?.error||error?.message||'Nilvera gönderimi tamamlanmadı.');
     eDocumentPreview=null;eDocumentCompose=null;
     if(data.sourceSynced)await loadAll();
@@ -5250,7 +5266,7 @@ async function edocSendPrepared(){
 }
 async function edocSyncSource(id){
  if(eDocumentActionBusy)return;eDocumentActionBusy=true;render();
- try{const {data,error}=await sb.functions.invoke('edocument-gateway',{body:{action:'sync_source',documentId:id}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Matrix sevkiyat kaydı eşitlenemedi.');await loadAll();await loadEDocumentCenter({force:true});alert('Nilvera belge numarası Matrix sevkiyatına yazıldı. Stok/sevk durumu güncellendi.');}
+ try{const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('edocument-gateway',{body:{action:'sync_source',documentId:id}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Matrix sevkiyat kaydı eşitlenemedi.');await loadAll();await loadEDocumentCenter({force:true});alert('Nilvera belge numarası Matrix sevkiyatına yazıldı. Stok/sevk durumu güncellendi.');}
  catch(e){alert(e.message||'Matrix sevkiyat kaydı eşitlenemedi.');}
  finally{eDocumentActionBusy=false;if(activeTab==='edocuments')render();}
 }
@@ -5307,14 +5323,14 @@ function renderEDocDraftModal(){
 async function edocDiscardPreview(){
  const p=eDocumentPreview;if(!p||eDocumentActionBusy)return;
  eDocumentPreview=null;render();
- const id=p.document?.id;if(id&&p.document?.document_type!=='e_despatch'){try{await sb.functions.invoke('einvoice-draft',{body:{action:'discard',documentId:id}});}catch{}try{await loadEDocumentCenter({force:true});}catch{}if(activeTab==='edocuments')render();}
+ const id=p.document?.id;if(id&&p.document?.document_type!=='e_despatch'){try{await (await ensureFreshSession(), sb.functions).invoke('einvoice-draft',{body:{action:'discard',documentId:id}});}catch{}try{await loadEDocumentCenter({force:true});}catch{}if(activeTab==='edocuments')render();}
 }
 async function edocOpenDraft(d){
  eDocumentCompose=null;
  const snapshot=d.payload_snapshot||{};
  if(d.document_type==='e_despatch'){eDocumentPreview={document:d,snapshot};render();return;}
  eDocumentActionBusy=true;render();
- try{const {data,error}=await sb.functions.invoke('einvoice-draft',{body:{action:'attach',documentId:d.id}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Taslak açılamadı.');eDocumentPreview={document:{...d,provider_metadata:data.provider_metadata,payload_snapshot:data.snapshot||snapshot},snapshot:data.snapshot||snapshot,html:data.html};}
+ try{const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('einvoice-draft',{body:{action:'attach',documentId:d.id}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Taslak açılamadı.');eDocumentPreview={document:{...d,provider_metadata:data.provider_metadata,payload_snapshot:data.snapshot||snapshot},snapshot:data.snapshot||snapshot,html:data.html};}
  catch(e){alert((e.message||'Taslak açılamadı.')+' Sevkiyattan faturayı yeniden hazırla.');}
  finally{eDocumentActionBusy=false;try{await loadEDocumentCenter({force:true});}catch{}render();}
 }
@@ -5342,7 +5358,7 @@ async function edocPreviewIncoming(id){
  const row=eDocumentRows.find(x=>x.id===id);if(!row||!row.provider_document_id)return;
  eDocumentIncomingPreview={id,busy:true};render();
  try{
-  const {data,error}=await sb.functions.invoke("edocument-viewer",{body:{action:"view",documentId:id}});
+  const {data,error}=await (await ensureFreshSession(), sb.functions).invoke("edocument-viewer",{body:{action:"view",documentId:id}});
   if(error||!data?.ok||typeof data?.html!=="string")throw new Error(data?.error||error?.message||"Belge önizlemesi alınamadı.");
   if(eDocumentIncomingPreview?.id!==id)return;
   eDocumentIncomingPreview={id,busy:false,html:data.html};render();
@@ -5352,7 +5368,7 @@ async function edocDownloadPdf(id){
  const p=eDocumentIncomingPreview;if(!p||p.pdfBusy)return;
  p.pdfBusy=true;render();
  try{
-  const {data,error}=await sb.functions.invoke("edocument-viewer",{body:{action:"pdf",documentId:id}});
+  const {data,error}=await (await ensureFreshSession(), sb.functions).invoke("edocument-viewer",{body:{action:"pdf",documentId:id}});
   if(error||!data?.ok||!data?.base64)throw new Error(data?.error||error?.message||"PDF alınamadı.");
   const bin=atob(data.base64),bytes=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
   const url=URL.createObjectURL(new Blob([bytes],{type:"application/pdf"}));
@@ -5369,20 +5385,20 @@ async function edocRespondIncoming(id,response){
    if(reason===null)return;if(!reason.trim()){alert("Ret gerekçesi gerekli.");return;}
    if(!confirm(label+" belgesini REDDEDECEKSİN. Gerekçe: "+reason.trim()+"\n\nBu işlem yasal yanıt oluşturur. Devam edilsin mi?"))return;
    eDocumentActionBusy=true;render();
-   try{const {data,error}=await sb.functions.invoke('edocument-gateway',{body:{action:'respond',documentId:id,response,reason:reason.trim(),confirmResponse:true}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Yanıt gönderilemedi.');await loadEDocumentCenter({force:true});alert("Ret yanıtı Nilvera’ya iletildi.");}
+   try{const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('edocument-gateway',{body:{action:'respond',documentId:id,response,reason:reason.trim(),confirmResponse:true}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Yanıt gönderilemedi.');await loadEDocumentCenter({force:true});alert("Ret yanıtı Nilvera’ya iletildi.");}
    catch(e){await loadEDocumentCenter({force:true});alert(e.message||'Yanıt gönderilemedi.');}
    finally{eDocumentActionBusy=false;if(activeTab==='edocuments')render();}
    return;
  }
  if(!confirm(label+" belgesini KABUL edeceksin. Bu işlem yasal yanıt oluşturur. Devam edilsin mi?"))return;
  eDocumentActionBusy=true;render();
- try{const {data,error}=await sb.functions.invoke('edocument-gateway',{body:{action:'respond',documentId:id,response,confirmResponse:true}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Yanıt gönderilemedi.');await loadEDocumentCenter({force:true});alert("Kabul yanıtı Nilvera’ya iletildi.");}
+ try{const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('edocument-gateway',{body:{action:'respond',documentId:id,response,confirmResponse:true}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Yanıt gönderilemedi.');await loadEDocumentCenter({force:true});alert("Kabul yanıtı Nilvera’ya iletildi.");}
  catch(e){await loadEDocumentCenter({force:true});alert(e.message||'Yanıt gönderilemedi.');}
  finally{eDocumentActionBusy=false;if(activeTab==='edocuments')render();}
 }
 async function edocRefreshOne(id){
  if(eDocumentActionBusy)return;eDocumentActionBusy=true;render();
- try{const {data,error}=await sb.functions.invoke('edocument-gateway',{body:{action:'refresh',documentId:id}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Durum sorgulanamadı.');await loadEDocumentCenter({force:true});}
+ try{const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('edocument-gateway',{body:{action:'refresh',documentId:id}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Durum sorgulanamadı.');await loadEDocumentCenter({force:true});}
  catch(e){alert(e.message||'Durum sorgulanamadı.');}
  finally{eDocumentActionBusy=false;if(activeTab==='edocuments')render();}
 }
@@ -5390,7 +5406,7 @@ async function edocRefreshPending(){
  if(eDocumentActionBusy)return;const rows=eDocumentRows.filter(d=>d.direction==='outbound'&&d.source_kind!=='nilvera_portal'&&d.provider_document_id&&['submitted','sending','accepted','rejected'].includes(d.status));
  if(!rows.length){alert('Durum sorgulanacak gönderilmiş belge yok.');return;}
  eDocumentActionBusy=true;render();let ok=0,failed=0;
- for(const d of rows){try{const {data,error}=await sb.functions.invoke('edocument-gateway',{body:{action:'refresh',documentId:d.id}});if(error||!data?.ok)failed++;else ok++;}catch{failed++;}}
+ for(const d of rows){try{const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('edocument-gateway',{body:{action:'refresh',documentId:d.id}});if(error||!data?.ok)failed++;else ok++;}catch{failed++;}}
  await loadEDocumentCenter({force:true});eDocumentActionBusy=false;if(activeTab==='edocuments')render();alert('Durum kontrolü tamamlandı. Başarılı: '+ok+' · Hata: '+failed+'.');
 }
 
@@ -7355,7 +7371,7 @@ async function archiveQuotePdf(options,q=quote){
     }
   }
   const {html}=buildNativeQuoteHtml(q);
-  const {data:created,error:createError}=await sb.functions.invoke('quote-pdf-render',{body:{action:'create',quoteId:q.id,contentHash:hash,html}});
+  const {data:created,error:createError}=await (await ensureFreshSession(), sb.functions).invoke('quote-pdf-render',{body:{action:'create',quoteId:q.id,contentHash:hash,html}});
   if(createError) throw createError;
   if(!created||!created.ok) throw new Error(created&&created.error||'Chrome PDF işi başlatılamadı.');
   const jobId=created.jobId;
@@ -7363,7 +7379,7 @@ async function archiveQuotePdf(options,q=quote){
   for(let attempt=0;status!=='complete'&&attempt<60;attempt++){
     if(status==='failed') throw new Error(created.error||'Chrome PDF üretimi başarısız.');
     await new Promise(resolve=>setTimeout(resolve,2500));
-    const {data:check,error:statusError}=await sb.functions.invoke('quote-pdf-render',{body:{action:'status',jobId}});
+    const {data:check,error:statusError}=await (await ensureFreshSession(), sb.functions).invoke('quote-pdf-render',{body:{action:'status',jobId}});
     if(statusError) throw statusError;
     if(!check||!check.ok) throw new Error(check&&check.error||'PDF üretim durumu okunamadı.');
     status=check.status;
@@ -7393,7 +7409,7 @@ async function createGmailDraftForQuote(q,sourceItem){
   try{
   const file=await archiveQuotePdf({download:false},q);
   const sourceEmail=sourceItem?{threadId:sourceItem.threadId,messageId:sourceItem.messageId,fromEmail:sourceItem.fromEmail}:q.sourceEmail?{threadId:q.sourceEmail.threadId,messageId:q.sourceEmail.messageId,fromEmail:q.sourceEmail.fromEmail}:null;
-  const {data,error}=await sb.functions.invoke('quote-mail-draft',{body:{quoteId:q.id,documentHash:file.contentHash,sourceEmail,replyText:quoteReplyText(q)}});
+  const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('quote-mail-draft',{body:{quoteId:q.id,documentHash:file.contentHash,sourceEmail,replyText:quoteReplyText(q)}});
   if(error) throw error;
   if(!data||!data.ok) throw new Error(data&&data.error||'Gmail yanıt taslağı oluşturulamadı.');
   if(sourceItem){ sourceItem.status='draft-created'; sourceItem.quoteId=q.id; sourceItem.draftUrl=data.gmailUrl; sourceItem.error=''; await saveGmailIntake(); if(activeTab==='gmailInbox') render(); }
@@ -9235,7 +9251,9 @@ function startIdleWatcher(){
   touchActivity(true);
   ['pointerdown','keydown','scroll','touchstart','mousemove'].forEach(ev=>window.addEventListener(ev, ()=>touchActivity(false), { passive:true }));
   idleTimer = setInterval(()=>{ if(idleExpired()) secureSignOut('idle'); }, 20000);
-  document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && idleExpired()) secureSignOut('idle'); });
+  document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && idleExpired()) secureSignOut('idle'); else if(!document.hidden) ensureFreshSession(); });
+  window.addEventListener('online', ()=>ensureFreshSession());
+  setInterval(()=>{ if(!document.hidden) ensureFreshSession(); }, 60000);
 }
 
 /* ---- Çıkış: oturumu kapat, bu cihazdaki iş verisi kopyasını sil ---- */
