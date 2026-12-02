@@ -455,7 +455,7 @@
 .edoc-rate .mono{font-size:15px;font-weight:600;}
 .edoc-rate em{font-style:normal;font-size:11px;color:var(--gray-500);}
 .edoc-alert{margin:14px 0 0;padding:10px 12px;background:#f5e7e4;color:var(--danger);font-size:12px;border-left:3px solid var(--danger);}
-.edoc-board{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:22px 0 30px;}
+.edoc-board{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:22px 0 30px;}
 .edoc-col{background:var(--white);border:1px solid var(--hairline);display:flex;flex-direction:column;min-width:0;}
 .edoc-col>header{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;border-bottom:1px solid var(--hairline);font-size:11px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--gray-700);}
 .edoc-col>header b{font-size:15px;color:var(--ink);letter-spacing:0;}
@@ -878,6 +878,7 @@ let eDocumentActionBusy = false;
 let eDocumentFilter = { direction:'all', type:'all', status:'all', search:'' };
 let eDocumentExpandedId = "";
 let eDocumentCompose = null;
+let despatchDefaults = {};   // son kullanılan araç/sürücü/taşıyıcı (e-İrsaliye formu için)
 let gmailIntakeBusy = false;
 let gmailIntakeTimer = null;
 
@@ -1209,6 +1210,13 @@ function renderStorageBanner(){
 }
 
 /* ---------------- STORAGE ---------------- */
+// Sunucu (e-İrsaliye gönderimi) resmi irsaliye no yazınca sevkiyata stockSyncPending bırakır; stok çıkışını burada işle.
+async function processDespatchStockSync(){
+  const pend = (shipments||[]).filter(s=>s && s.stockSyncPending);
+  if(!pend.length) return;
+  pend.forEach(s=>{ applyShipmentStock(s); delete s.stockSyncPending; });
+  try{ await saveStockMoves(); await saveShipments(); }catch(e){ console.warn('stok eşitleme', e); }
+}
 async function loadAll(){
   await initStorage();
   if(storageMode==='supabase'){ try{ await prefetchAllKV(); }catch(e){ console.warn('Toplu yükleme yapılamadı, parça parça yüklenecek', e); } }
@@ -1220,6 +1228,7 @@ async function loadAll(){
   try{ const sm = await stGet('godo:stock-moves'); if(sm && sm.value) stockMoves = JSON.parse(sm.value); }catch(e){}
   try{ const po = await stGet('godo:purchase-orders'); if(po && po.value) purchaseOrders = JSON.parse(po.value); }catch(e){}
   try{ const sh = await stGet('godo:shipments'); if(sh && sh.value) shipments = JSON.parse(sh.value); }catch(e){}
+  try{ const dd = await stGet('godo:despatch-defaults'); if(dd && dd.value) despatchDefaults = JSON.parse(dd.value)||{}; }catch(e){}
   try{ const pv = await stGet('godo:purchase-invoices'); if(pv && pv.value) purchaseInvoices = JSON.parse(pv.value); }catch(e){}
   try{ const cm = await stGet('godo:cash-moves'); if(cm && cm.value) cashMoves = JSON.parse(cm.value); }catch(e){}
   try{ const fx = await stGet('godo:fx-rates'); if(fx && fx.value) fxRates = JSON.parse(fx.value); }catch(e){}
@@ -1269,6 +1278,7 @@ async function loadAll(){
   }
   await normalizeCustomerNames();
   try{ await backfillOrderQty(); await migrateOrdersToShipments(); for(const oid of [...new Set(shipments.map(s=>s.orderId))]) await syncOrderPipelineStatus(oid); }catch(e){ console.error('Sipariş taşıma hatası', e); }
+  try{ await processDespatchStockSync(); }catch(e){}
   try{ autoSyncFxRates(); }catch(e){}
   if(backfillEnglishTerms()) await saveTermTemplates();
   document.getElementById('storageModeLabel').textContent = storageModeLabel();
@@ -3533,7 +3543,8 @@ function renderIrsaliyePrint(){
   <div class="preview-wrap">
     <div class="preview-toolbar">
       <button class="btn btn-ghost" id="btnBackOrdersFromIrsaliye">← Siparişlere Dön</button>
-      <button class="btn btn-primary" id="btnPrintIrsaliye">PDF Olarak Kaydet / Yazdır</button>
+      ${String(s.officialIrsaliyeNo||'').trim()?`<span class="mono" style="align-self:center;font-size:12px;font-weight:700;">e-İrsaliye ${escapeHtml(s.officialIrsaliyeNo)}</span>`:`<button class="btn btn-primary" id="btnEDespatchFromShip">e-İrsaliye Hazırla</button>`}
+      <button class="btn ${String(s.officialIrsaliyeNo||'').trim()?'btn-primary':'btn-ghost'}" id="btnPrintIrsaliye">${String(s.officialIrsaliyeNo||'').trim()?'PDF Olarak Kaydet / Yazdır':'İç sevk formu (yazdır)'}</button>
     </div>
     <div class="screen-only-note" style="max-width:900px;margin:0 auto 12px;display:flex;align-items:center;gap:8px;">
       <label style="font-size:11px;font-weight:700;color:var(--gray-500);white-space:nowrap;">Not (araç plaka, şoför vb. — opsiyonel):</label>
@@ -3546,6 +3557,8 @@ function attachIrsaliyePrintHandlers(){
   const s = shipments.find(x=>x.id===shipPrintId);
   const backBtn = document.getElementById('btnBackOrdersFromIrsaliye');
   if(!backBtn) return;   // sevkiyat bulunamadıysa (silinmiş) işleyici yok
+  const edBtn = document.getElementById('btnEDespatchFromShip');
+  if(edBtn) edBtn.onclick = ()=>{ eDocumentPreview=null; eDocumentCompose={ shipmentId:s.id, type:'e_despatch', issueDate:todayStr() }; activeTab='edocuments'; render(); if(!eDocumentLoaded) loadEDocumentCenter().then(()=>{ if(activeTab==='edocuments') render(); }); };
   backBtn.onclick = ()=>{ activeTab='orders'; render(); };
   const prn = document.getElementById('btnPrintIrsaliye'); if(prn) prn.onclick = ()=>window.print();
   const inp = document.getElementById('irsaliyeNoteInput');
@@ -4989,7 +5002,12 @@ function edocActiveForShipment(id){
   return eDocumentRows.find(d=>d.direction==='outbound' && String(d.source_id)===String(id) && d.document_type!=='e_despatch' && !['failed','cancelled','rejected'].includes(d.status));
 }
 function edocNavCount(){
-  try{ return edocToInvoice().length + (Array.isArray(eDocumentRows)?eDocumentRows.filter(d=>d.direction==='inbound'&&['received','awaiting_response','response_uncertain'].includes(d.status)).length:0); }catch(e){ return 0; }
+  try{ return edocToInvoice().length + edocToDespatch().length + (Array.isArray(eDocumentRows)?eDocumentRows.filter(d=>d.direction==='inbound'&&['received','awaiting_response','response_uncertain'].includes(d.status)).length:0); }catch(e){ return 0; }
+}
+const EDESPATCH_START = '2026-12-01';   // e-İrsaliye kaydının başladığı gün; öncesi kâğıt irsaliyeyle gitti
+function edocDespatchActive(id){ return (eDocumentRows||[]).find(d=>d.direction==='outbound'&&d.document_type==='e_despatch'&&String(d.source_id)===String(id)&&!['failed','cancelled','rejected'].includes(d.status)); }
+function edocToDespatch(){
+  return edocCandidates().filter(s=>!String(s.officialIrsaliyeNo||'').trim() && String(s.date||'')>=EDESPATCH_START && !edocDespatchActive(s.id)).sort((a,b)=>String(a.date||'').localeCompare(String(b.date||'')));
 }
 function edocToInvoice(){
   return edocCandidates().filter(s=>!shipIsInvoiced(s) && !edocActiveForShipment(s.id)).sort((a,b)=>String(a.date||'').localeCompare(String(b.date||'')));
@@ -5058,7 +5076,6 @@ function renderEDocumentsCompose(){
   const type = c.type || 'e_invoice', isDespatch = type==='e_despatch', net = shipNet(s), sym = s.currency || '€';
   const issue = c.issueDate || todayStr();
   const items = (s.lines||[]).map(l=>`<div class="edoc-item"><span class="mono">${escapeHtml(l.code||'')}</span><span class="mono">${fmtQty(parseFloat(l.qty)||0)} × ${escapeHtml(sym)} ${fmt(parseFloat(l.unitPrice)||0)}</span></div>`).join('');
-  const dispatchFields=[['licensePlate','Araç plakası'],['carrierName','Taşıyıcı adı'],['carrierTaxNumber','Taşıyıcı VKN (varsa)'],['driverFirstName','Sürücü adı'],['driverLastName','Sürücü soyadı'],['driverTaxNumber','Sürücü TCKN/VKN'],['deliveryCity','Teslimat ili'],['deliveryDistrict','Teslimat ilçesi'],['deliveryAddress','Teslimat adresi'],['despatchNumber','Belge seri no (varsa)'],['shipmentNumber','Taşıma no (varsa)']];
   return `<div class="edoc-drawer-head"><div><div class="edoc-kicker">${escapeHtml(s.orderNo||'Sevkiyat')}</div><h3>${isDespatch?'e-İrsaliye hazırla':'Fatura hazırla'}</h3></div><button class="edoc-x" id="edoc-compose-close" aria-label="Kapat">×</button></div>
   <div class="edoc-drawer-body">
     <input type="hidden" id="edoc-source" value="${escapeAttr(String(s.id))}">
@@ -5078,9 +5095,41 @@ function renderEDocumentsCompose(){
         <div class="field"><label>Alıcı etiketi (varsa)</label><input id="edoc-customer-alias" placeholder="urn:mail:…"></div></div>
       </details>
     </div>
-    <div id="edoc-dispatch-fields" style="display:${isDespatch?'block':'none'};"><div class="edoc-grid2">${dispatchFields.map(([k,l])=>`<div class="field"><label>${l}</label><input id="edoc-${k}"></div>`).join('')}</div></div>
+    <div id="edoc-dispatch-fields" style="display:${isDespatch?'block':'none'};">${isDespatch?edocDespatchForm(s):''}</div>
   </div>
-  <div class="edoc-drawer-foot"><button id="edoc-prepare" class="btn btn-primary" ${eDocumentActionBusy?'disabled':''}>${eDocumentActionBusy?'Hazırlanıyor…':'Önizlemeyi aç'}</button><span class="edoc-muted">Fatura Nilvera’da taslak olarak hazırlanır, GİB’e gitmez. Kesmek için önizlemede onay verirsin.</span></div>`;
+  <div class="edoc-drawer-foot"><button id="edoc-prepare" class="btn btn-primary" ${eDocumentActionBusy?'disabled':''}>${eDocumentActionBusy?'Hazırlanıyor…':'Önizlemeyi aç'}</button><span class="edoc-muted">${isDespatch?'e-İrsaliye Nilvera’da taslak olarak hazırlanır, GİB’e gitmez. Göndermek için önizlemede onay verirsin.':'Fatura Nilvera’da taslak olarak hazırlanır, GİB’e gitmez. Kesmek için önizlemede onay verirsin.'}</span></div>`;
+}
+function edocDespatchForm(s){
+  const d=despatchDefaults||{}, cari=customers.find(c=>String(c.id||'')===String(s.customer?.customerId||''))||{};
+  const addr=String(cari.address||s.customer?.address||'').replace(/\s*\n\s*/g,' ').trim();
+  const mode=(eDocumentCompose&&eDocumentCompose.despatchMode)||d.mode||'own';
+  const now=new Date(), hh=String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0');
+  const f=(id,label,val,extra='')=>`<div class="field"><label>${label}</label><input id="edoc-${id}" value="${escapeAttr(val||'')}" ${extra}></div>`;
+  return `<div class="edoc-grid2">
+      ${f('issueDate','İrsaliye tarihi',todayStr(),`type="date" max="${escapeAttr(todayStr())}"`)}
+      ${f('despatchTime','Sevk saati',hh,'type="time"')}
+    </div>
+    <div class="edoc-seg small" style="margin:6px 0 10px;">${[['own','Kendi aracımız'],['carrier','Kargo / nakliye firması']].map(([v,l])=>`<button type="button" class="${mode===v?'on':''}" data-despatch-mode="${v}">${l}</button>`).join('')}</div>
+    <input type="hidden" id="edoc-mode" value="${escapeAttr(mode)}">
+    <div class="edoc-grid2" id="edoc-own-grid" style="display:${mode==='own'?'grid':'none'};">
+      ${f('licensePlate','Araç plakası',d.licensePlate,'placeholder="35 ABC 123"')}
+      ${f('trailerPlate','Dorse plakası (varsa)',d.trailerPlate)}
+      ${f('driverFirstName','Sürücü adı',d.driverFirstName)}
+      ${f('driverLastName','Sürücü soyadı',d.driverLastName)}
+      ${f('driverTaxNumber','Sürücü TCKN',d.driverTaxNumber,'inputmode="numeric" maxlength="11"')}
+    </div>
+    <div class="edoc-grid2" id="edoc-carrier-grid" style="display:${mode==='carrier'?'grid':'none'};">
+      ${f('carrierName','Taşıyıcı firma unvanı',d.carrierName,'placeholder="ör. Yurtiçi Kargo Servisi A.Ş."')}
+      ${f('carrierTaxNumber','Taşıyıcı VKN',d.carrierTaxNumber,'inputmode="numeric" maxlength="11"')}
+      ${f('carrierCity','Taşıyıcı ili',d.carrierCity)}
+      ${f('carrierDistrict','Taşıyıcı ilçesi',d.carrierDistrict)}
+      ${f('carrierPlate','Araç plakası (biliniyorsa)',d.carrierPlate)}
+    </div>
+    <div class="edoc-kicker" style="margin-top:8px;">Teslimat adresi</div>
+    ${f('deliveryAddress','Adres',addr)}
+    <div class="edoc-grid2">${f('deliveryCity','İl',cari.city||'')}${f('deliveryDistrict','İlçe',cari.district||'')}</div>
+    ${f('note','Not (irsaliyede görünür)',s.irsaliyeNote||'')}
+    <p class="edoc-muted" style="margin-top:6px;">Fiyat yazılmaz; irsaliyede yalnız ürün kodu, açıklama ve miktar görünür. Sevkiyatın ${escapeHtml(s.irsaliyeNo||'')} iç numarası nota eklenir.</p>`;
 }
 function renderEDocumentsRows(){
   let rows=eDocumentRows.slice();
@@ -5113,7 +5162,7 @@ function renderEDocumentsPage(){
   const ready=edocIsReady(), st=eDocumentStatus||{};
   const awaiting=eDocumentRows.filter(d=>d.direction==='inbound'&&['received','awaiting_response','response_uncertain'].includes(d.status)).sort((a,b)=>edocResponseDeadline(a).localeCompare(edocResponseDeadline(b)));
   const drafts=eDocumentRows.filter(d=>d.direction==='outbound'&&d.status==='draft');
-  const toInvoice=edocToInvoice();
+  const toInvoice=edocToInvoice(), toDespatch=edocToDespatch();
   const rates=edocLatestSellRates();
   const connLabel=!st.providerKeyConfigured?'Nilvera · anahtar yok':ready?'Nilvera · '+(st.providerEnvironment==='live'?'Canlı':'Test'):'Nilvera · hazır değil';
   const card=(title,count,body,empty)=>`<section class="edoc-col"><header><span>${title}</span><b class="mono">${count}</b></header>${count?body:`<div class="edoc-col-empty">${empty}</div>`}</section>`;
@@ -5129,6 +5178,10 @@ function renderEDocumentsPage(){
       <div class="edoc-task-top"><b>${escapeHtml(s.customer?.name||'Müşteri')}</b><span class="mono">${escapeHtml(s.currency||'€')} ${fmt(shipNet(s))}</span></div>
       <div class="edoc-task-meta mono">${escapeHtml(s.orderNo||'')} · sevk ${escapeHtml(formatDate(s.date||''))}</div>
       ${dup?`<div class="edoc-task-warn">Bu müşteriye Nilvera’da ${escapeHtml(dup.document_number||'')} (${escapeHtml(formatDate(dup.issue_date||''))}, ${edocMoney(dup.total_amount,dup.currency)}) kesilmiş. Aynı sevkiyatın faturasıysa yeniden kesme.</div>`:''}<div class="edoc-task-acts"><button class="edoc-link strong" data-edoc-compose="${escapeAttr(String(s.id))}|e_invoice">Fatura hazırla</button>${s.officialIrsaliyeNo?'':`<button class="edoc-link" data-edoc-compose="${escapeAttr(String(s.id))}|e_despatch">e-İrsaliye</button>`}</div></div>`;}).join('')+(toInvoice.length>6?`<div class="edoc-col-empty">+${toInvoice.length-6} sevkiyat daha</div>`:'');
+  const despHtml=toDespatch.slice(0,6).map(s=>`<div class="edoc-task">
+      <div class="edoc-task-top"><b>${escapeHtml(s.customer?.name||'Müşteri')}</b><span class="mono">${(s.lines||[]).length} kalem</span></div>
+      <div class="edoc-task-meta mono">${escapeHtml(s.orderNo||'')} · ${escapeHtml(s.irsaliyeNo||'')} · sevk ${escapeHtml(formatDate(s.date||''))}</div>
+      <div class="edoc-task-acts"><button class="edoc-link strong" data-edoc-compose="${escapeAttr(String(s.id))}|e_despatch">e-İrsaliye hazırla</button></div></div>`).join('');
   const drawer = eDocumentPreview && !eDocumentPreview.html ? renderEDocPreview() : (eDocumentCompose ? renderEDocumentsCompose() : '');
   const seg=(key,items)=>`<div class="edoc-seg small">${items.map(([v,l])=>`<button type="button" class="${eDocumentFilter[key]===v?'on':''}" data-edoc-filter="${key}|${v}">${l}</button>`).join('')}</div>`;
   return `<div class="edoc">
@@ -5147,6 +5200,7 @@ function renderEDocumentsPage(){
     ${eDocumentError?`<div class="edoc-alert">${escapeHtml(eDocumentError)}</div>`:''}
     <div class="edoc-board">
       ${card('Yanıt bekleyen gelen fatura',awaiting.length,awaitingHtml,'Bekleyen yanıt yok.')}
+      ${card('e-İrsaliye bekleyen sevkiyat',toDespatch.length,despHtml,'İrsaliyesi kesilmemiş sevkiyat yok.')}
       ${card('Gönderime hazır taslak',drafts.length,draftsHtml,'Taslak yok.')}
       ${card('Faturalanacak sevkiyat',toInvoice.length,shipHtml,'Faturalanmamış sevkiyat yok.')}
     </div>
@@ -5203,6 +5257,7 @@ function attachEDocumentHandlers(){
   const cx=document.getElementById('edoc-compose-close'); if(cx) cx.onclick=closeDrawer;
   const cancel=document.getElementById('edoc-cancel-preview'); if(cancel) cancel.onclick=closeDrawer;
   document.querySelectorAll('[data-edoc-type]').forEach(b=>{ b.onclick=()=>{ if(!eDocumentCompose) return; eDocumentCompose.issueDate=document.getElementById('edoc-issue-date')?.value||eDocumentCompose.issueDate; eDocumentCompose.type=b.dataset.edocType; render(); }; });
+  document.querySelectorAll('[data-despatch-mode]').forEach(b=>{ b.onclick=()=>{ if(!eDocumentCompose) return; const m=b.dataset.despatchMode; eDocumentCompose.despatchMode=m; document.getElementById('edoc-mode').value=m; document.querySelectorAll('[data-despatch-mode]').forEach(x=>x.classList.toggle('on',x.dataset.despatchMode===m)); document.getElementById('edoc-own-grid').style.display=m==='own'?'grid':'none'; document.getElementById('edoc-carrier-grid').style.display=m==='carrier'?'grid':'none'; }; });
   const prepare=document.getElementById('edoc-prepare'); if(prepare) prepare.onclick=()=>edocPrepareSelected();
   const vatSelect=document.getElementById('edoc-vat-rate');
   if(vatSelect) vatSelect.onchange=()=>{ vatSelect.dataset.userEdited='true'; const wrap=document.getElementById('edoc-vat-exemption-wrap'); if(wrap) wrap.style.display=vatSelect.value==='0'?'block':'none'; edocUpdateFxSlot(); };
@@ -5218,6 +5273,7 @@ async function edocPrepareSelected(){
   const sourceId=document.getElementById('edoc-source')?.value||'', type=document.getElementById('edoc-type')?.value||'e_invoice';
   const shipment=edocCandidates().find(s=>String(s.id)===sourceId);
   if(!shipment){alert('Önce bir sevkiyat seç.');return;}
+  if(type==='e_despatch') return edocPrepareDespatch(shipment);
   if(type!=='e_despatch'){
     const linkedId=String(shipment.customer?.customerId||'');
     const linkedCustomer=linkedId?customers.find(c=>String(c.id||'')===linkedId):null;
@@ -5273,8 +5329,45 @@ async function edocPrepareSelected(){
   }catch(e){alert(e.message||'Belge taslağı hazırlanamadı.');}
   finally{eDocumentActionBusy=false;if(activeTab==='edocuments')render();}
 }
+async function edocPrepareDespatch(shipment){
+  const v=id=>(document.getElementById('edoc-'+id)?.value||'').trim();
+  const mode=v('mode')||'own';
+  const dispatch={mode,issueDate:v('issueDate'),despatchTime:v('despatchTime'),licensePlate:mode==='own'?v('licensePlate'):v('carrierPlate'),trailerPlate:mode==='own'?v('trailerPlate'):'',driverFirstName:v('driverFirstName'),driverLastName:v('driverLastName'),driverTaxNumber:v('driverTaxNumber'),carrierName:v('carrierName'),carrierTaxNumber:v('carrierTaxNumber'),carrierCity:v('carrierCity'),carrierDistrict:v('carrierDistrict'),deliveryAddress:v('deliveryAddress'),deliveryCity:v('deliveryCity'),deliveryDistrict:v('deliveryDistrict'),note:v('note')};
+  const miss=[];
+  if(mode==='own'){ if(!dispatch.licensePlate)miss.push('araç plakası'); if(!dispatch.driverFirstName||!dispatch.driverLastName)miss.push('sürücü adı soyadı'); if(!/^\d{11}$/.test(dispatch.driverTaxNumber))miss.push('sürücü 11 haneli TCKN'); }
+  else { if(!dispatch.carrierName)miss.push('taşıyıcı unvanı'); if(!/^\d{10,11}$/.test(dispatch.carrierTaxNumber))miss.push('taşıyıcı VKN'); if(!dispatch.carrierCity||!dispatch.carrierDistrict)miss.push('taşıyıcı il/ilçe'); }
+  if(!dispatch.deliveryAddress||!dispatch.deliveryCity||!dispatch.deliveryDistrict)miss.push('teslimat adresi, il, ilçe');
+  if(miss.length){alert('e-İrsaliye için eksik: '+miss.join(', ')+'.');return;}
+  despatchDefaults={mode,licensePlate:mode==='own'?dispatch.licensePlate:(despatchDefaults.licensePlate||''),trailerPlate:dispatch.trailerPlate||despatchDefaults.trailerPlate||'',driverFirstName:dispatch.driverFirstName||despatchDefaults.driverFirstName||'',driverLastName:dispatch.driverLastName||despatchDefaults.driverLastName||'',driverTaxNumber:dispatch.driverTaxNumber||despatchDefaults.driverTaxNumber||'',carrierName:dispatch.carrierName||despatchDefaults.carrierName||'',carrierTaxNumber:dispatch.carrierTaxNumber||despatchDefaults.carrierTaxNumber||'',carrierCity:dispatch.carrierCity||despatchDefaults.carrierCity||'',carrierDistrict:dispatch.carrierDistrict||despatchDefaults.carrierDistrict||'',carrierPlate:mode==='carrier'?dispatch.licensePlate:(despatchDefaults.carrierPlate||'')};
+  try{ await stSet('godo:despatch-defaults', JSON.stringify(despatchDefaults)); }catch(e){}
+  eDocumentActionBusy=true;render();
+  try{
+    const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('edespatch',{body:{action:'prepare',shipmentId:String(shipment.id),dispatch}});
+    if(error||!data?.ok)throw new Error(data?.error||error?.message||'e-İrsaliye taslağı hazırlanamadı.');
+    eDocumentPreview={document:data.document,snapshot:data.snapshot,html:data.html};
+    eDocumentCompose=null;
+    await loadEDocumentCenter({force:true});
+  }catch(e){alert(e.message||'e-İrsaliye taslağı hazırlanamadı.');}
+  finally{eDocumentActionBusy=false;if(activeTab==='edocuments')render();}
+}
+async function edocSendDespatch(){
+  const d=eDocumentPreview.document,s=eDocumentPreview.snapshot||{},name=s.customer?.name||'alıcı';
+  if(!confirm(name+' için e-İrsaliye GİB’e gönderilecek. Gönderilen irsaliye geri alınamaz (yalnız alıcı reddedebilir). Onaylıyor musun?'))return;
+  eDocumentActionBusy=true;render();
+  try{
+    const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('edespatch',{body:{action:'send',documentId:d.id,confirmSend:true}});
+    if(error||!data?.ok)throw new Error(data?.error||error?.message||'e-İrsaliye gönderilemedi.');
+    eDocumentPreview=null;eDocumentCompose=null;
+    if(data.sourceSynced)await loadAll();
+    await loadEDocumentCenter({force:true});
+    const no=data.document?.document_number||'';
+    alert(data.sourceSynced?'e-İrsaliye gönderildi: '+no+'. Sevkiyata işlendi, stoktan düşüldü.':'e-İrsaliye gönderildi'+(no?' ('+no+')':'')+'. Numara henüz gelmediyse e-Belgeler’de satırdaki “Sevkiyata yaz” ile işle.');
+  }catch(e){alert(e.message||'e-İrsaliye gönderilemedi.');await loadEDocumentCenter({force:true});}
+  finally{eDocumentActionBusy=false;if(activeTab==='edocuments')render();}
+}
 async function edocSendPrepared(){
   if(eDocumentActionBusy||!eDocumentPreview?.document)return;
+  if(eDocumentPreview.document.document_type==='e_despatch') return edocSendDespatch();
   const d=eDocumentPreview.document,s=eDocumentPreview.snapshot||{},name=s.customer?.name||'alıcı',type=edocTypeLabel(d.document_type),total=edocMoney(s.gross_amount,s.currency);
   if(!confirm(name+' için '+total+' tutarlı '+type+' kesilecek ve GİB’e gönderilecek. Bu işlem geri alınamaz. Onaylıyor musun?'))return;
   eDocumentActionBusy=true;render();
@@ -5338,26 +5431,27 @@ function sandboxIncomingEDocumentHtml(raw){
 function renderEDocDraftModal(){
  const p=eDocumentPreview;if(!p||!p.html)return '';
  const d=p.document||{},s=p.snapshot||{},fx=s.currency_conversion||null;
+ const desp=d.document_type==='e_despatch';
  const fxLine=fx&&fx.source_currency&&fx.source_currency!=='TRY'?`<span class="edoc-muted">${edocMoney(fx.source_net_amount,fx.source_currency)} × ${edocRate(fx.rate)} (TCMB satış ${escapeHtml(formatDate(fx.rate_date||''))})</span>`:'';
  return `<div class="edoc-in-preview-backdrop" id="edoc-out-backdrop"><section class="edoc-in-preview" role="dialog" aria-modal="true" aria-label="Fatura önizlemesi">
   <div class="edoc-view-head">
    <div class="edoc-view-meta"><div class="edoc-kicker">${escapeHtml(edocTypeLabel(d.document_type||'e_invoice'))} önizlemesi · henüz gönderilmedi</div><b>${escapeHtml(s.customer?.name||'')}</b>
-    <div class="edoc-view-line"><span class="mono">${escapeHtml(formatDate(s.issue_date||''))}</span><span class="mono"><b>${edocMoney(s.gross_amount,s.currency)}</b></span>${fxLine}<span class="edoc-muted">KDV %${Number(s.vat_rate)||0}</span></div></div>
-   <div class="edoc-view-acts"><button id="edoc-out-discard" class="btn btn-ghost" ${eDocumentActionBusy?'disabled':''}>Vazgeç</button><button id="edoc-confirm-send" class="btn btn-primary" ${!edocIsReady()||eDocumentActionBusy?'disabled':''}>${eDocumentActionBusy?'Kesiliyor…':'Onayla ve faturayı kes'}</button></div>
+    <div class="edoc-view-line"><span class="mono">${escapeHtml(formatDate(s.issue_date||''))}</span>${desp?`<span class="edoc-muted">${escapeHtml((s.lines||[]).length+' kalem · '+(s.dispatch?.mode==='carrier'?'Taşıyıcı: '+(s.dispatch?.carrierName||''):'Araç '+(s.dispatch?.licensePlate||''))+(s.receiver_registered===false?' · alıcı e-İrsaliye kullanıcısı değil, kâğıt çıktısını mal ile ver':''))}</span>`:`<span class="mono"><b>${edocMoney(s.gross_amount,s.currency)}</b></span>${fxLine}<span class="edoc-muted">KDV %${Number(s.vat_rate)||0}</span>`}</div></div>
+   <div class="edoc-view-acts"><button id="edoc-out-discard" class="btn btn-ghost" ${eDocumentActionBusy?'disabled':''}>Vazgeç</button><button id="edoc-confirm-send" class="btn btn-primary" ${!edocIsReady()||eDocumentActionBusy?'disabled':''}>${eDocumentActionBusy?(desp?'Gönderiliyor…':'Kesiliyor…'):(desp?'Onayla ve e-İrsaliyeyi gönder':'Onayla ve faturayı kes')}</button></div>
   </div>
   <div class="edoc-in-preview-body"><iframe id="edoc-out-frame" class="edoc-in-preview-frame" title="Fatura önizlemesi" sandbox="" referrerpolicy="no-referrer"></iframe></div></section></div>`;
 }
 async function edocDiscardPreview(){
  const p=eDocumentPreview;if(!p||eDocumentActionBusy)return;
  eDocumentPreview=null;render();
- const id=p.document?.id;if(id&&p.document?.document_type!=='e_despatch'){try{await (await ensureFreshSession(), sb.functions).invoke('einvoice-draft',{body:{action:'discard',documentId:id}});}catch{}try{await loadEDocumentCenter({force:true});}catch{}if(activeTab==='edocuments')render();}
+ const id=p.document?.id;if(id){try{await (await ensureFreshSession(), sb.functions).invoke(p.document?.document_type==='e_despatch'?'edespatch':'einvoice-draft',{body:{action:'discard',documentId:id}});}catch{}try{await loadEDocumentCenter({force:true});}catch{}if(activeTab==='edocuments')render();}
 }
 async function edocOpenDraft(d){
  eDocumentCompose=null;
  const snapshot=d.payload_snapshot||{};
- if(d.document_type==='e_despatch'){eDocumentPreview={document:d,snapshot};render();return;}
+ const desp=d.document_type==='e_despatch';
  eDocumentActionBusy=true;render();
- try{const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('einvoice-draft',{body:{action:'attach',documentId:d.id}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Taslak açılamadı.');eDocumentPreview={document:{...d,provider_metadata:data.provider_metadata,payload_snapshot:data.snapshot||snapshot},snapshot:data.snapshot||snapshot,html:data.html};}
+ try{const {data,error}=await (await ensureFreshSession(), sb.functions).invoke(desp?'edespatch':'einvoice-draft',{body:{action:desp?'view':'attach',documentId:d.id}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Taslak açılamadı.');eDocumentPreview={document:{...d,provider_metadata:data.provider_metadata,payload_snapshot:data.snapshot||snapshot},snapshot:data.snapshot||snapshot,html:data.html};}
  catch(e){alert((e.message||'Taslak açılamadı.')+' Sevkiyattan faturayı yeniden hazırla.');}
  finally{eDocumentActionBusy=false;try{await loadEDocumentCenter({force:true});}catch{}render();}
 }
@@ -7898,7 +7992,7 @@ if(activeTab==='edocuments'){ attachEDocumentHandlers(); }
         name: val('c-name'), legalName: val('c-legalName'), contactName: val('c-contactName'), tagline: val('c-tagline'), address: val('c-address'),
         taxOffice: val('c-taxOffice'), taxNo: val('c-taxNo'), phone: val('c-phone'),
         email: val('c-email'), website: val('c-website'), iban: val('c-iban'),
-        city: val('c-city').trim(), district: val('c-district').trim(), eInvoiceSerie: val('c-eInvoiceSerie').trim().toUpperCase(), eArchiveSerie: val('c-eArchiveSerie').trim().toUpperCase()
+        city: val('c-city').trim(), district: val('c-district').trim(), eInvoiceSerie: val('c-eInvoiceSerie').trim().toUpperCase(), eArchiveSerie: val('c-eArchiveSerie').trim().toUpperCase(), eDespatchSerie: (document.getElementById('c-eDespatchSerie')?val('c-eDespatchSerie'):company.eDespatchSerie||'').trim().toUpperCase()
       };
       saveCompany();
       const ind = document.getElementById('c-saveIndicator');
@@ -8322,6 +8416,7 @@ function renderSettingsCompany(){
       <div class="field"><label>İlçe</label><input id="c-district" value="${escapeAttr(company.district||'')}" placeholder="Karşıyaka"></div>
       <div class="field"><label>e-Fatura seri ön eki</label><input id="c-eInvoiceSerie" maxlength="3" value="${escapeAttr(company.eInvoiceSerie||'GEF')}" placeholder="GEF"></div>
       <div class="field"><label>e-Arşiv seri ön eki</label><input id="c-eArchiveSerie" maxlength="3" value="${escapeAttr(company.eArchiveSerie||'')}" placeholder="Nilvera’daki e-Arşiv serisi"></div>
+      <div class="field"><label>e-İrsaliye seri ön eki</label><input id="c-eDespatchSerie" maxlength="3" value="${escapeAttr(company.eDespatchSerie||'')}" placeholder="boşsa Nilvera’daki varsayılan seri"></div>
       <div class="field"><label>Telefon</label><input id="c-phone" value="${escapeAttr(company.phone)}"></div>
       <div class="field"><label>E-posta</label><input id="c-email" value="${escapeAttr(company.email)}"></div>
       <div class="field"><label>Website</label><input id="c-website" value="${escapeAttr(company.website)}"></div>
