@@ -3107,12 +3107,21 @@ function salesInvoiceNumberConflicts(){
   shipments.filter(s=>shipIsInvoiced(s)&&invoiceNumberKey(s.invoiceNo)).forEach(s=>{
     const key = invoiceNumberKey(s.invoiceNo); if(!map.has(key)) map.set(key,[]); map.get(key).push(s);
   });
-  return [...map.values()].filter(rows=>rows.length>1);
+  // Tek fatura birden çok sevkiyatı kapsayabilir (aynı müşteri, aynı tarih, farklı kalemler) — bu mükerrer değildir.
+  // Uyarı: farklı müşteri/tarih ya da aynı sipariş kalemi iki kez faturalanmışsa.
+  return [...map.values()].filter(rows=>{
+    if(rows.length<2) return false;
+    const cust=new Set(rows.map(r=>String(r.customer?.customerId||r.customer?.taxNo||r.customer?.name||''))), dates=new Set(rows.map(r=>String(r.invoiceDate||'')));
+    if(cust.size>1||dates.size>1) return true;
+    const seen=new Set(); for(const r of rows) for(const l of (r.lines||[])){ const k=String(l.quoteItemId||''); if(!k) continue; if(seen.has(k)) return true; seen.add(k); }
+    return false;
+  });
 }
 function shipDueDate(s){
   if(!shipIsInvoiced(s)) return '';
   if(s.dueDateOverride) return s.dueDateOverride;
-  const t = parseInt(s.termDays);
+  let t = parseInt(s.termDays);
+  if(isNaN(t)){ const c=(customers||[]).find(x=>String(x.id||'')===String(s.customer?.customerId||'')); t=parseInt(c&&c.paymentTermDays); }   // sevkiyatta vade yoksa cari vadesi
   if(isNaN(t) || !s.invoiceDate) return '';
   return addDaysStr(s.invoiceDate, t);
 }
