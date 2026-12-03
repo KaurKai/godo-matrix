@@ -714,7 +714,7 @@ function emptyCompany(){
 function emptyCustomer(){
   return { id:null, name:"", address:"", taxOffice:"", taxNo:"", website:"", contacts:[], notes:[], tags:[],
     defaultPaymentTplId:"", defaultDeliveryTplId:"", defaultShippingTplId:"", lastContactDate:"",
-    stage:"", source:"", industry:"", employees:"", linkedin:"", city:"", country:"" };
+    stage:"Aday", source:"", industry:"", employees:"", linkedin:"", city:"", country:"" };
 }
 function emptyProduct(){
   return { id:null, code:"", desc:"", delivery:"", listPrice:"", buyDiscount:"", discount:"", category:"", supplierId:"", minStock:"" };
@@ -1279,6 +1279,7 @@ async function loadAll(){
   await normalizeCustomerNames();
   try{ await backfillOrderQty(); await migrateOrdersToShipments(); for(const oid of [...new Set(shipments.map(s=>s.orderId))]) await syncOrderPipelineStatus(oid); }catch(e){ console.error('Sipariş taşıma hatası', e); }
   try{ await processDespatchStockSync(); }catch(e){}
+  try{ if(syncCustomerStages()) await saveCustomers(); }catch(e){}
   try{ autoSyncFxRates(); }catch(e){}
   if(backfillEnglishTerms()) await saveTermTemplates();
   document.getElementById('storageModeLabel').textContent = storageModeLabel();
@@ -1302,7 +1303,26 @@ function logContactAndOpenMail(customerId, email){
 }
 async function saveProducts(){ await stSet('godo:products', JSON.stringify(products)); }
 async function saveSuppliers(){ await stSet('godo:suppliers', JSON.stringify(suppliers)); }
-async function saveIndex(){ await stSet('godo:quotes-index', JSON.stringify(quotesIndex)); }
+async function saveIndex(){ await stSet('godo:quotes-index', JSON.stringify(quotesIndex)); if(syncCustomerStages()) await saveCustomers(); }
+// Cari aşaması işlem geçmişinden: sipariş/sevkiyat → Müşteri; teklif → Teklif (yalnız erken aşamadan yükseltir); hiçbiri → Aday (aşama boşsa).
+// Pasif/Kaybedildi/Aranmayacak elle verilmiş kararlardır; teklif bunları değiştirmez, yeni sipariş Müşteri'ye çevirir.
+function syncCustomerStages(){
+  const key = (id,name)=> id ? 'i:'+id : 'n:'+foldTR(name||'');
+  const ordered = new Set(), quoted = new Set();
+  (quotesIndex||[]).forEach(q=>{ const k=key(q.customerId,q.customerName); if(isOrderStatus(q.status)) ordered.add(k); else if(q.status && q.status!=='Taslak') quoted.add(k); });
+  (proposalsIndex||[]).forEach(p=>{ if(p.status && p.status!=='Taslak') quoted.add(key(p.customerId,p.customerName)); });
+  (shipments||[]).forEach(sh=>ordered.add(key(sh.customer?.customerId, sh.customer?.name)));
+  let changed = false;
+  (customers||[]).forEach(c=>{
+    const ks=[key(c.id,''), key('',c.name)], has=set=>ks.some(k=>set.has(k));
+    let want = c.stage||'';
+    if(has(ordered)) want = 'Müşteri';
+    else if(has(quoted) && ['','Aday','İletişimde','İlgili'].includes(want)) want = 'Teklif';
+    else if(!want) want = 'Aday';
+    if(want!==(c.stage||'')){ c.stage = want; changed = true; }
+  });
+  return changed;
+}
 async function updateOrderField(id, field, value){
   const r = await stGet('godo:quote:'+id);
   if(r && r.value){
