@@ -3460,11 +3460,13 @@ function openShipmentPaymentsModal(id){
       if(!(amt > 0)){ alert('Geçerli bir tutar gir.'); return; }
       if(!date){ alert('Tahsilat tarihi gerekli.'); return; }
       if(amt > currentRest + 0.004){ alert('Tahsilat kalan tutarı aşamaz ('+cur+' '+fmt(currentRest)+').'); return; }
-      s.payments = (s.payments||[]).concat([{ id:crypto.randomUUID(), date, amount:amt, method:ov.querySelector('#py-method').value, reference:ov.querySelector('#py-reference').value.trim(), note:ov.querySelector('#py-note').value.trim() }]);
-      await afterShipmentChange(s.orderId); draw();
+      const pay = { id:crypto.randomUUID(), date, amount:amt, method:ov.querySelector('#py-method').value, reference:ov.querySelector('#py-reference').value.trim(), note:ov.querySelector('#py-note').value.trim() };
+      s.payments = (s.payments||[]).concat([pay]);
+      const mv = bookCashMoveForPayments('in', (quotesIndex.find(x=>x.id===s.orderId)||{}).customerId||s.customer?.customerId||('n:'+foldTR(s.customer?.name||'')), upperCompanyName(s.customer?.name||''), [{ obj:s, kind:'sale', docNo:s.invoiceNo, cur:shipInvoiceCurrency(s), amount:amt, payment:pay }], pay);
+      await afterShipmentChange(s.orderId); if(mv) await saveCashMoves(); draw();
     };
     ov.querySelectorAll('[data-del-pay]').forEach(b=>{
-      b.onclick = async ()=>{ if(!confirm('Bu tahsilat kaydı silinsin mi?')) return; s.payments = s.payments.filter(p=>p.id!==b.dataset.delPay); await afterShipmentChange(s.orderId); draw(); };
+      b.onclick = async ()=>{ if(!confirm('Bu tahsilat kaydı silinsin mi?')) return; const gone=(s.payments||[]).find(p=>p.id===b.dataset.delPay); s.payments = s.payments.filter(p=>p.id!==b.dataset.delPay); const cm=unbookCashMovePayment(gone, s.id); await afterShipmentChange(s.orderId); if(cm) await saveCashMoves(); draw(); };
     });
   };
   if(!shipIsInvoiced(s)){ alert('Önce sevkiyatın fatura numarasını gir.'); return; }
@@ -4135,10 +4137,13 @@ function openPurchasePaymentsModal(id){
       if(!(amt > 0)){ alert('Geçerli bir tutar gir.'); return; }
       if(!date){ alert('Ödeme tarihi gerekli.'); return; }
       if(amt > currentRest + 0.004){ alert('Ödeme kalan tutarı aşamaz ('+cur+' '+fmt(currentRest)+').'); return; }
-      pi.payments = (pi.payments||[]).concat([{ id:crypto.randomUUID(), date, amount:amt, method:ov.querySelector('#pp-method').value, reference:ov.querySelector('#pp-reference').value.trim(), note:ov.querySelector('#pp-note').value.trim() }]);
-      await savePurchaseInvoices(); draw();
+      const pay = { id:crypto.randomUUID(), date, amount:amt, method:ov.querySelector('#pp-method').value, reference:ov.querySelector('#pp-reference').value.trim(), note:ov.querySelector('#pp-note').value.trim() };
+      pi.payments = (pi.payments||[]).concat([pay]);
+      const sup = suppliers.find(x=>x.id===pi.supplierId);
+      const mv = bookCashMoveForPayments('out', pi.supplierId, sup?sup.name:'', [{ obj:pi, kind:'purchase', docNo:pi.invoiceNo, cur:pi.currency||'₺', amount:amt, payment:pay }], pay);
+      await savePurchaseInvoices(); if(mv) await saveCashMoves(); draw();
     };
-    ov.querySelectorAll('[data-del-pay]').forEach(b=>{ b.onclick = async ()=>{ if(!confirm('Bu ödeme kaydı silinsin mi?')) return; pi.payments = pi.payments.filter(p=>p.id!==b.dataset.delPay); await savePurchaseInvoices(); draw(); }; });
+    ov.querySelectorAll('[data-del-pay]').forEach(b=>{ b.onclick = async ()=>{ if(!confirm('Bu ödeme kaydı silinsin mi?')) return; const gone=(pi.payments||[]).find(p=>p.id===b.dataset.delPay); pi.payments = pi.payments.filter(p=>p.id!==b.dataset.delPay); const cm=unbookCashMovePayment(gone, pi.id); await savePurchaseInvoices(); if(cm) await saveCashMoves(); draw(); }; });
   };
   draw();
 }
@@ -4339,7 +4344,10 @@ function openBulkPaymentModal(kind, partyKey){
     if(left > 0.004 || !allocations.length) return;
     const date = ov.querySelector('#bp-date').value || todayStr(), note = (ov.querySelector('#bp-note').value.trim()+' (toplu)').trim();
     const method = ov.querySelector('#bp-method').value, reference = ov.querySelector('#bp-reference').value.trim();
-    allocations.forEach(a=>{ a.item.obj.payments = (a.item.obj.payments||[]).concat([{ id:crypto.randomUUID(), date, amount:a.amount, method, reference, note }]); });
+    const booked = [];
+    allocations.forEach(a=>{ const pay={ id:crypto.randomUUID(), date, amount:a.amount, method, reference, note }; a.item.obj.payments = (a.item.obj.payments||[]).concat([pay]); booked.push({ obj:a.item.obj, kind:isSale?'sale':'purchase', docNo:a.item.docNo, cur, amount:a.amount, payment:pay }); });
+    const first = allocations[0].item; const mv = bookCashMoveForPayments(isSale?'in':'out', first.partyKey, first.partyName, booked, { date, method, reference, note });
+    if(mv) await saveCashMoves();
     if(isSale){ await saveShipments(); for(const oid of new Set(allocations.map(a=>a.item.obj.orderId))) await syncOrderPipelineStatus(oid); }
     else await savePurchaseInvoices();
     ov.remove(); render();
@@ -4348,6 +4356,25 @@ function openBulkPaymentModal(kind, partyKey){
 /* ---------------- BANKA HAREKETLERİ (elle: gelen / giden para → faturalara otomatik dağıtım, artan avans) ---------------- */
 let cashMoves = [];
 async function saveCashMoves(){ await stSet('godo:cash-moves', JSON.stringify(cashMoves)); }
+// Fatura ekranından (tekil/toplu) girilen tahsilat/ödeme de banka hareketi olarak kaydedilsin.
+// items: [{ obj, kind:'sale'|'purchase', docNo, cur, amount, payment }]  — payment nesnesine cashMoveId yazılır.
+function bookCashMoveForPayments(kind, partyKey, partyName, items, { date, method, reference, note }){
+  if(!items.length || /mahsup/i.test(String(method||'')+' '+String(note||''))) return null;
+  const cur = items[0].cur; if(items.some(i=>i.cur!==cur)) return null;
+  const move = { id:crypto.randomUUID(), kind, partyKey:String(partyKey||''), partyName:partyName||'', date, amount:round2(items.reduce((a,i)=>a+i.amount,0)), currency:cur, method:method||'', reference:reference||'', note:note||'', allocations:[], unallocated:0, createdAt:new Date().toISOString() };
+  items.forEach(i=>{ i.payment.cashMoveId = move.id; move.allocations.push({ docKind:i.kind, docId:i.obj.id, docNo:i.docNo||'', docCur:cur, docAmount:round2(i.amount), payAmount:round2(i.amount), rate:1 }); });
+  cashMoves = (cashMoves||[]).concat([move]);
+  return move;
+}
+// Faturadan bir ödeme satırı silinince bağlı banka hareketinden de düş.
+function unbookCashMovePayment(payment, docId){
+  if(!payment || !payment.cashMoveId) return false;
+  const m = (cashMoves||[]).find(x=>x.id===payment.cashMoveId); if(!m) return false;
+  m.allocations = (m.allocations||[]).filter(a=>!(a.docId===docId && Math.abs(Number(a.docAmount)-Number(payment.amount))<0.01));
+  m.amount = round2(Number(m.amount) - Number(payment.tlAmount||payment.amount));
+  if(!m.allocations.length && !(Number(m.unallocated)>0.004)) cashMoves = cashMoves.filter(x=>x.id!==m.id);
+  return true;
+}
 function cashPartyOptions(kind){
   const items = kind==='in' ? saleItems() : purchaseItems();
   const open = {}; items.filter(i=>i.remaining>0.005 && !i.estimated).forEach(i=>{ const o = open[i.partyKey] = open[i.partyKey] || { key:i.partyKey, name:i.partyName, n:0, rem:{} }; o.n++; o.rem[i.cur] = (o.rem[i.cur]||0) + i.remaining; });
