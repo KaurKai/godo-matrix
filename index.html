@@ -5131,7 +5131,7 @@ function edocDespatchForm(s){
     ${f('deliveryAddress','Adres',addr)}
     <div class="edoc-grid2">${f('deliveryCity','İl',cari.city||'')}${f('deliveryDistrict','İlçe',cari.district||'')}${f('deliveryPostalCode','Posta kodu',cari.postalCode||((addr.match(/\b(0[1-9]|[1-7]\d|8[01])\d{3}\b/g)||[]).pop()||''),'inputmode="numeric" maxlength="5"')}</div>
     ${f('note','Not (irsaliyede görünür)',s.irsaliyeNote||'')}
-    <p class="edoc-muted" style="margin-top:6px;">Fiyat yazılmaz; irsaliyede yalnız ürün kodu, açıklama ve miktar görünür. Sevkiyatın ${escapeHtml(s.irsaliyeNo||'')} iç numarası nota eklenir.</p>`;
+    <p class="edoc-muted" style="margin-top:6px;">Fiyat yazılmaz; irsaliyede ürün kodu ve miktar görünür. Müşterinin sipariş no’su varsa nota ve sipariş referansına eklenir.</p>`;
 }
 function renderEDocumentsRows(){
   let rows=eDocumentRows.slice();

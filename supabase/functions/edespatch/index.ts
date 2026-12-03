@@ -58,8 +58,8 @@ const plate = (v: unknown) => String(v || "").toLocaleUpperCase("tr-TR").replace
 function party(p: any) {
   return { Name: str(p.legalName || p.name, 250), TaxNumber: String(p.taxNo || "").replace(/\D/g, ""), TaxOffice: str(p.taxOffice, 100), Address: str(p.address, 400), District: str(p.district, 60), City: str(p.city, 60), Country: "Türkiye", ...(str(p.postalCode, 10) ? { PostalCode: str(p.postalCode, 10) } : {}), ...(p.phone ? { Phone: str(p.phone, 40) } : {}), ...(p.email ? { Email: str(p.email, 120) } : {}) };
 }
-function payload(s: any) {
-  const d = obj(s.dispatch), issue = String(s.issue_date) + "T00:00:00", time = /^\d{2}:\d{2}$/.test(String(d.despatchTime || "")) ? String(d.despatchTime) : "09:00";
+function payload(s: any, xslt = "") {
+  const d = obj(s.dispatch), time = /^\d{2}:\d{2}$/.test(String(d.despatchTime || "")) ? String(d.despatchTime) : "09:00", issue = String(s.issue_date) + "T" + time + ":00";
   const own = d.mode !== "carrier";
   const shipmentInfo: Record<string, unknown> = {};
   if (plate(d.licensePlate)) shipmentInfo.LicensePlateID = plate(d.licensePlate);
@@ -68,12 +68,11 @@ function payload(s: any) {
   if (!own) delivery.CarrierInfo = { Name: str(d.carrierName, 250), TaxNumber: String(d.carrierTaxNumber || "").replace(/\D/g, ""), Address: str(d.carrierAddress, 400), District: str(d.carrierDistrict, 60), City: str(d.carrierCity, 60), Country: "Türkiye", PostalCode: str(d.carrierPostalCode, 10) };
   const notes = [
     s.source?.customer_order_no ? "Sipariş No: " + s.source.customer_order_no + (s.source?.order_no ? " · Godo sipariş: " + s.source.order_no : "") : (s.source?.order_no ? "Godo sipariş: " + s.source.order_no : ""),
-    s.source?.internal_no ? "Matrix sevkiyat: " + s.source.internal_no : "",
     str(d.note, 500),
   ].filter(Boolean);
   return {
     EDespatch: {
-      DespatchInfo: { UUID: crypto.randomUUID(), DespatchType: "SEVK", DespatchProfile: "TEMELIRSALIYE", DespatchSerieOrNumber: String(s.despatch_serie), IssueDate: issue, ActualDespatchDateTime: String(s.issue_date) + "T" + time + ":00", CurrencyCode: "TRY", PayableAmount: 0 },
+      DespatchInfo: { UUID: crypto.randomUUID(), DespatchType: "SEVK", DespatchProfile: "TEMELIRSALIYE", DespatchSerieOrNumber: String(s.despatch_serie), IssueDate: issue, ActualDespatchDateTime: String(s.issue_date) + "T" + time + ":00", CurrencyCode: "TRY", PayableAmount: 0, ...(xslt ? { TemplateBase64String: xslt } : {}) },
       DespatchSupplierInfo: party(s.issuer),
       DeliveryCustomerInfo: party(s.customer),
       ShipmentDetail: { ShipmentInfo: shipmentInfo, Delivery: delivery, ...(plate(d.trailerPlate) ? { TransportEquipment: [plate(d.trailerPlate)] } : {}) },
@@ -184,7 +183,9 @@ Deno.serve(async (req) => {
       if (insErr || !doc) return reply({ ok: false, error: "Taslak kaydı oluşturulamadı." }, origin, 500);
       let created = "";
       try {
-        const r = await nilvera("/edespatch/Draft/Create", "POST", payload(snap));
+        let xslt = "";
+        try { const t = await admin.from("kv_store").select("value").eq("user_id", uid).eq("key", "godo:nilvera-xslt:edespatch").maybeSingle(); const raw = String(t.data?.value || ""); if (raw.includes("xsl:stylesheet")) { const bytes = new TextEncoder().encode(raw); let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); xslt = btoa(bin); } } catch { xslt = ""; }
+        const r = await nilvera("/edespatch/Draft/Create", "POST", payload(snap, xslt));
         created = String(r?.UUID || "").trim(); if (!UUID_RE.test(created)) throw new Error("Nilvera taslak kimliği dönmedi.");
         const meta = { remoteDraftUuid: created, remoteDraftCreatedAt: new Date().toISOString() };
         await admin.from("e_documents").update({ provider_metadata: meta }).eq("user_id", uid).eq("id", doc.id);
