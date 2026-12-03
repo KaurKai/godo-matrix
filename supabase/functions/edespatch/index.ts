@@ -49,14 +49,14 @@ function fromAddress(address: unknown) {
   for (let i = w.length - 1; i >= 0; i--) { const c = city(w[i]); if (c) { const d = i > 0 ? w[i - 1] : ""; return { city: c, district: d.length >= 3 && new RegExp(`^[${L}]+$`).test(d) && !/^(no|kat|daire|mah|mahallesi|cad|caddesi|sok|sokak|osb|mosb)$/i.test(d) ? title(d) : "" }; } }
   return { city: "", district: "" };
 }
-const postal = (address: unknown) => (String(address || "").match(/\b(0[1-9]|[1-7]\d|8[01])\d{3}\b/) || [""])[0];
+const postal = (address: unknown) => { const m = String(address || "").match(/\b(0[1-9]|[1-7]\d|8[01])\d{3}\b/g) || []; return m.length ? m[m.length - 1] : ""; };
 function placed(p: Record<string, any>) { const a = fromAddress(p.address); const address = String(p.address || "").replace(/\s*[\r\n]+\s*/g, " ").trim(); return { ...p, address, city: city(p.city) || str(p.city, 60) || a.city, district: str(p.district, 60) || a.district, postalCode: str(p.postalCode, 10) || postal(address) }; }
 
 // ---- Nilvera EDespatch modeli ----
 const unit = (u: unknown) => ({ adet: "C62", ad: "C62", pcs: "C62", c62: "C62", saat: "HUR", metre: "MTR", m: "MTR", kg: "KGM", set: "SET", paket: "PK", kutu: "BX" } as Record<string, string>)[String(u || "").trim().toLocaleLowerCase("tr-TR")] || "C62";
 const plate = (v: unknown) => String(v || "").toLocaleUpperCase("tr-TR").replace(/[^0-9A-Z]/g, "");
 function party(p: any) {
-  return { Name: str(p.legalName || p.name, 250), TaxNumber: String(p.taxNo || "").replace(/\D/g, ""), TaxOffice: str(p.taxOffice, 100), Address: str(p.address, 400), District: str(p.district, 60), City: str(p.city, 60), Country: "Türkiye", PostalCode: str(p.postalCode, 10), ...(p.phone ? { Phone: str(p.phone, 40) } : {}), ...(p.email ? { Email: str(p.email, 120) } : {}) };
+  return { Name: str(p.legalName || p.name, 250), TaxNumber: String(p.taxNo || "").replace(/\D/g, ""), TaxOffice: str(p.taxOffice, 100), Address: str(p.address, 400), District: str(p.district, 60), City: str(p.city, 60), Country: "Türkiye", ...(str(p.postalCode, 10) ? { PostalCode: str(p.postalCode, 10) } : {}), ...(p.phone ? { Phone: str(p.phone, 40) } : {}), ...(p.email ? { Email: str(p.email, 120) } : {}) };
 }
 function payload(s: any) {
   const d = obj(s.dispatch), issue = String(s.issue_date) + "T00:00:00", time = /^\d{2}:\d{2}$/.test(String(d.despatchTime || "")) ? String(d.despatchTime) : "09:00";
@@ -64,7 +64,7 @@ function payload(s: any) {
   const shipmentInfo: Record<string, unknown> = {};
   if (plate(d.licensePlate)) shipmentInfo.LicensePlateID = plate(d.licensePlate);
   if (own) shipmentInfo.DriverPerson = [{ FirstName: str(d.driverFirstName, 60), LastName: str(d.driverLastName, 60), TaxNumber: String(d.driverTaxNumber || "").replace(/\D/g, "") }];
-  const delivery: Record<string, unknown> = { AddressInfo: { Address: str(d.deliveryAddress, 400), District: str(d.deliveryDistrict, 60), City: str(d.deliveryCity, 60), Country: "Türkiye", ...(postal(d.deliveryAddress) ? { PostalCode: postal(d.deliveryAddress) } : {}) } };
+  const delivery: Record<string, unknown> = { AddressInfo: { Address: str(d.deliveryAddress, 400), District: str(d.deliveryDistrict, 60), City: str(d.deliveryCity, 60), Country: "Türkiye", PostalCode: str(d.deliveryPostalCode, 10) } };
   if (!own) delivery.CarrierInfo = { Name: str(d.carrierName, 250), TaxNumber: String(d.carrierTaxNumber || "").replace(/\D/g, ""), District: str(d.carrierDistrict, 60), City: str(d.carrierCity, 60), Country: "Türkiye" };
   const notes = [
     s.source?.customer_order_no ? "Sipariş No: " + s.source.customer_order_no + (s.source?.order_no ? " · Godo sipariş: " + s.source.order_no : "") : (s.source?.order_no ? "Godo sipariş: " + s.source.order_no : ""),
@@ -78,7 +78,7 @@ function payload(s: any) {
       DeliveryCustomerInfo: party(s.customer),
       ShipmentDetail: { ShipmentInfo: shipmentInfo, Delivery: delivery, ...(plate(d.trailerPlate) ? { TransportEquipment: [plate(d.trailerPlate)] } : {}) },
       DespatchLines: (Array.isArray(s.lines) ? s.lines : []).map((l: any) => ({ Name: str(l.product_code || l.description, 250), Description: str(l.description, 500), SellerCode: str(l.product_code, 100), DeliveredQuantity: Number(l.quantity), DeliveredUnitType: unit(l.unit), DeliveredUnitName: "Adet", QuantityPrice: 0, LineTotal: 0 })),
-      ...(s.source?.customer_order_no ? { OrderInfo: { OrderNumber: String(s.source.customer_order_no), OrderDate: (DAY_RE.test(String(s.source.customer_order_date || "")) ? s.source.customer_order_date : s.issue_date) + "T00:00:00" } } : {}),
+      ...(s.source?.customer_order_no ? { OrderReference: { ID: String(s.source.customer_order_no), IssueDate: (DAY_RE.test(String(s.source.customer_order_date || "")) ? s.source.customer_order_date : s.issue_date) + "T00:00:00" } } : {}),
       Notes: notes,
     },
     CustomerAlias: s.customer_alias || null,
@@ -156,8 +156,10 @@ Deno.serve(async (req) => {
         if (!/^\d{10,11}$/.test(String(d.carrierTaxNumber || "").replace(/\D/g, ""))) miss.push("taşıyıcı VKN");
         if (!city(d.carrierCity) || !str(d.carrierDistrict)) miss.push("taşıyıcı il/ilçe");
       }
-      const delivery = { address: str(d.deliveryAddress, 400) || customer.address, city: city(d.deliveryCity) || customer.city, district: str(d.deliveryDistrict, 60) || customer.district };
+      const delivery = { address: str(d.deliveryAddress, 400) || customer.address, city: city(d.deliveryCity) || customer.city, district: str(d.deliveryDistrict, 60) || customer.district, postalCode: String(d.deliveryPostalCode || "").replace(/\D/g, "") || postal(d.deliveryAddress) || customer.postalCode };
       if (!delivery.address || !delivery.city || !delivery.district) miss.push("teslimat adresi il/ilçe");
+      if (!/^\d{5}$/.test(delivery.postalCode)) miss.push("teslimat posta kodu (5 hane)");
+      if (!/^\d{5}$/.test(String(customer.postalCode || ""))) customer.postalCode = delivery.postalCode;
       const lines = (Array.isArray(shipment.lines) ? shipment.lines : []).map((l: any) => ({ product_code: str(l.code, 100), description: str(l.desc || l.code, 500), quantity: Number(l.qty) || 0, unit: l.unit || "Adet", quote_item_id: String(l.quoteItemId || "") })).filter((l: any) => l.quantity > 0);
       if (!lines.length || lines.some((l: any) => !l.product_code)) miss.push("kalem ürün kodları");
       if (miss.length) return reply({ ok: false, error: "e-İrsaliye hazırlanamadı. Eksik/geçersiz: " + miss.join(", ") + "." }, origin);
@@ -168,13 +170,13 @@ Deno.serve(async (req) => {
       const serie = await pickSerie(company);
       if (!serie) return reply({ ok: false, error: "e-İrsaliye seri ön eki bulunamadı. Nilvera portalında e-İrsaliye serisi tanımlayın ya da Ayarlar › Şirket Bilgileri'ne 3 karakterlik e-İrsaliye serisini yazın." }, origin);
       const aliases = list(await nilvera("/general/GlobalCompany/Check/TaxNumber/" + encodeURIComponent(customer.taxNo) + "?globalUserType=DespatchAdvice")).map((x: any) => String(x?.Name || "").trim()).filter(Boolean);
-      const given = str(d.customerAlias, 200);
+      const given = str(d.customerAlias, 200), GIB_ALIAS = "urn:mail:irsaliyepk@gib.gov.tr";   // kayıtlı olmayan alıcı: GİB sanal posta kutusu
       if (given && aliases.length && !aliases.includes(given)) return reply({ ok: false, error: "Girilen alıcı etiketi Nilvera kayıtlarında yok: " + given }, origin);
       const snap = {
         document_type: "e_despatch", direction: "outbound", issue_date: issueDate, currency: "TRY", gross_amount: 0, net_amount: 0,
         source: { kind: "shipment", id: shipmentId, order_no: str(shipment.orderNo, 60), internal_no: str(shipment.irsaliyeNo, 60), customer_order_no: customerOrderNo || null, customer_order_date: customerOrderDate || null },
-        issuer, customer, lines, despatch_serie: serie, customer_alias: given || aliases[0] || null, receiver_registered: aliases.length > 0,
-        dispatch: { mode, despatchTime: /^\d{2}:\d{2}$/.test(String(d.despatchTime || "")) ? String(d.despatchTime) : "09:00", licensePlate: plate(d.licensePlate), trailerPlate: plate(d.trailerPlate), driverFirstName: str(d.driverFirstName, 60), driverLastName: str(d.driverLastName, 60), driverTaxNumber: String(d.driverTaxNumber || "").replace(/\D/g, ""), carrierName: str(d.carrierName, 250), carrierTaxNumber: String(d.carrierTaxNumber || "").replace(/\D/g, ""), carrierCity: city(d.carrierCity), carrierDistrict: str(d.carrierDistrict, 60), deliveryAddress: delivery.address, deliveryCity: delivery.city, deliveryDistrict: delivery.district, note: str(d.note, 500) },
+        issuer, customer, lines, despatch_serie: serie, customer_alias: given || aliases[0] || GIB_ALIAS, receiver_registered: aliases.length > 0,
+        dispatch: { mode, despatchTime: /^\d{2}:\d{2}$/.test(String(d.despatchTime || "")) ? String(d.despatchTime) : "09:00", licensePlate: plate(d.licensePlate), trailerPlate: plate(d.trailerPlate), driverFirstName: str(d.driverFirstName, 60), driverLastName: str(d.driverLastName, 60), driverTaxNumber: String(d.driverTaxNumber || "").replace(/\D/g, ""), carrierName: str(d.carrierName, 250), carrierTaxNumber: String(d.carrierTaxNumber || "").replace(/\D/g, ""), carrierCity: city(d.carrierCity), carrierDistrict: str(d.carrierDistrict, 60), deliveryAddress: delivery.address, deliveryCity: delivery.city, deliveryDistrict: delivery.district, deliveryPostalCode: delivery.postalCode, note: str(d.note, 500) },
       };
       const { data: doc, error: insErr } = await admin.from("e_documents").insert({ user_id: uid, document_type: "e_despatch", direction: "outbound", source_kind: "shipment", source_id: shipmentId, status: "draft", provider_key: "nilvera", issue_date: issueDate, currency: "TRY", total_amount: 0, idempotency_key: "despatch:" + shipmentId + ":" + crypto.randomUUID(), payload_snapshot: snap, provider_metadata: {} }).select("id,status,document_type,direction,source_kind,source_id,issue_date,currency,total_amount,payload_snapshot,provider_metadata,created_at").single();
       if (insErr || !doc) return reply({ ok: false, error: "Taslak kaydı oluşturulamadı." }, origin, 500);

@@ -5127,7 +5127,7 @@ function edocDespatchForm(s){
     </div>
     <div class="edoc-kicker" style="margin-top:8px;">Teslimat adresi</div>
     ${f('deliveryAddress','Adres',addr)}
-    <div class="edoc-grid2">${f('deliveryCity','İl',cari.city||'')}${f('deliveryDistrict','İlçe',cari.district||'')}</div>
+    <div class="edoc-grid2">${f('deliveryCity','İl',cari.city||'')}${f('deliveryDistrict','İlçe',cari.district||'')}${f('deliveryPostalCode','Posta kodu',cari.postalCode||((addr.match(/\b(0[1-9]|[1-7]\d|8[01])\d{3}\b/g)||[]).pop()||''),'inputmode="numeric" maxlength="5"')}</div>
     ${f('note','Not (irsaliyede görünür)',s.irsaliyeNote||'')}
     <p class="edoc-muted" style="margin-top:6px;">Fiyat yazılmaz; irsaliyede yalnız ürün kodu, açıklama ve miktar görünür. Sevkiyatın ${escapeHtml(s.irsaliyeNo||'')} iç numarası nota eklenir.</p>`;
 }
@@ -5332,14 +5332,16 @@ async function edocPrepareSelected(){
 async function edocPrepareDespatch(shipment){
   const v=id=>(document.getElementById('edoc-'+id)?.value||'').trim();
   const mode=v('mode')||'own';
-  const dispatch={mode,issueDate:v('issueDate'),despatchTime:v('despatchTime'),licensePlate:mode==='own'?v('licensePlate'):v('carrierPlate'),trailerPlate:mode==='own'?v('trailerPlate'):'',driverFirstName:v('driverFirstName'),driverLastName:v('driverLastName'),driverTaxNumber:v('driverTaxNumber'),carrierName:v('carrierName'),carrierTaxNumber:v('carrierTaxNumber'),carrierCity:v('carrierCity'),carrierDistrict:v('carrierDistrict'),deliveryAddress:v('deliveryAddress'),deliveryCity:v('deliveryCity'),deliveryDistrict:v('deliveryDistrict'),note:v('note')};
+  const dispatch={mode,issueDate:v('issueDate'),despatchTime:v('despatchTime'),licensePlate:mode==='own'?v('licensePlate'):v('carrierPlate'),trailerPlate:mode==='own'?v('trailerPlate'):'',driverFirstName:v('driverFirstName'),driverLastName:v('driverLastName'),driverTaxNumber:v('driverTaxNumber'),carrierName:v('carrierName'),carrierTaxNumber:v('carrierTaxNumber'),carrierCity:v('carrierCity'),carrierDistrict:v('carrierDistrict'),deliveryAddress:v('deliveryAddress'),deliveryCity:v('deliveryCity'),deliveryDistrict:v('deliveryDistrict'),deliveryPostalCode:v('deliveryPostalCode'),note:v('note')};
   const miss=[];
   if(mode==='own'){ if(!dispatch.licensePlate)miss.push('araç plakası'); if(!dispatch.driverFirstName||!dispatch.driverLastName)miss.push('sürücü adı soyadı'); if(!/^\d{11}$/.test(dispatch.driverTaxNumber))miss.push('sürücü 11 haneli TCKN'); }
   else { if(!dispatch.carrierName)miss.push('taşıyıcı unvanı'); if(!/^\d{10,11}$/.test(dispatch.carrierTaxNumber))miss.push('taşıyıcı VKN'); if(!dispatch.carrierCity||!dispatch.carrierDistrict)miss.push('taşıyıcı il/ilçe'); }
   if(!dispatch.deliveryAddress||!dispatch.deliveryCity||!dispatch.deliveryDistrict)miss.push('teslimat adresi, il, ilçe');
+  if(!/^\d{5}$/.test(dispatch.deliveryPostalCode))miss.push('5 haneli posta kodu');
   if(miss.length){alert('e-İrsaliye için eksik: '+miss.join(', ')+'.');return;}
   despatchDefaults={mode,licensePlate:mode==='own'?dispatch.licensePlate:(despatchDefaults.licensePlate||''),trailerPlate:dispatch.trailerPlate||despatchDefaults.trailerPlate||'',driverFirstName:dispatch.driverFirstName||despatchDefaults.driverFirstName||'',driverLastName:dispatch.driverLastName||despatchDefaults.driverLastName||'',driverTaxNumber:dispatch.driverTaxNumber||despatchDefaults.driverTaxNumber||'',carrierName:dispatch.carrierName||despatchDefaults.carrierName||'',carrierTaxNumber:dispatch.carrierTaxNumber||despatchDefaults.carrierTaxNumber||'',carrierCity:dispatch.carrierCity||despatchDefaults.carrierCity||'',carrierDistrict:dispatch.carrierDistrict||despatchDefaults.carrierDistrict||'',carrierPlate:mode==='carrier'?dispatch.licensePlate:(despatchDefaults.carrierPlate||'')};
   try{ await stSet('godo:despatch-defaults', JSON.stringify(despatchDefaults)); }catch(e){}
+  { const cari=customers.find(c=>String(c.id||'')===String(shipment.customer?.customerId||'')); if(cari){ let ch=false; if(!cari.postalCode){cari.postalCode=dispatch.deliveryPostalCode;ch=true;} if(!cari.city&&dispatch.deliveryCity){cari.city=dispatch.deliveryCity;ch=true;} if(!cari.district&&dispatch.deliveryDistrict){cari.district=dispatch.deliveryDistrict;ch=true;} if(ch){ try{ await saveCustomers(); }catch(e){} } } }
   eDocumentActionBusy=true;render();
   try{
     const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('edespatch',{body:{action:'prepare',shipmentId:String(shipment.id),dispatch}});
