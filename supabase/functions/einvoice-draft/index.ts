@@ -52,6 +52,7 @@ const unit = (u: unknown) => ({ adet: "C62", ad: "C62", pcs: "C62", c62: "C62", 
 const trDate = (d: unknown) => String(d || "").slice(0, 10).split("-").reverse().join(".");
 const trMoney = (n: number) => n.toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 function invoiceNotes(s: any): string[] {
+  if (Array.isArray(s.custom_notes)) return s.custom_notes.map((x: unknown) => String(x || "").slice(0, 300)).filter(Boolean);
   const fx = obj(s.currency_conversion), src = String(fx.source_currency || s.currency || "TRY").toUpperCase(), rate = Number(fx.rate || 0);
   const bal = s.account_balance === null || s.account_balance === undefined ? null : Number(s.account_balance);
   return [
@@ -68,7 +69,7 @@ function payload(s: any, xslt = "") {
   const party = (p: any) => ({ TaxNumber: String(p.taxNo || "").replace(/\D/g, ""), Name: String(p.legalName || p.name || ""), TaxOffice: String(p.taxOffice || ""), Address: String(p.address || ""), Country: "Türkiye", City: String(p.city || ""), District: String(p.district || ""), ...(p.phone ? { Phone: String(p.phone) } : {}), ...(p.email ? { Mail: String(p.email) } : {}) });
   const lines = (Array.isArray(s.lines) ? s.lines : []).map((l: any, i: number) => ({ Index: String(i + 1), SellerCode: null, Name: String(l.product_code || "").trim() || l.description, Description: l.description, Quantity: Number(l.quantity), UnitType: unit(l.unit), Price: Number(l.unit_price), AllowanceTotal: 0, KDVPercent: Number(l.tax_rate || 0), KDVTotal: Number((Number(l.quantity) * Number(l.unit_price) * Number(l.tax_rate || 0) / 100).toFixed(2)) }));
   const b = s.vat_buckets || {};
-  const info: Record<string, unknown> = { UUID: crypto.randomUUID(), InvoiceType: String(s.invoice_type || "SATIS"), ...(Number(s.vat_rate) === 0 ? { TaxExemptionReasonInfo: { KDVExemptionReasonCode: String(s.vat_exemption_code || "") } } : {}), ...(archive ? {} : { InvoiceProfile: s.invoice_profile || "TEMELFATURA" }), InvoiceSerieOrNumber: String(s.invoice_serie), IssueDate: issue, CurrencyCode: "TRY", ExchangeRate: 1, ...(s.internal_dispatch_number ? { DespatchDocumentReference: [{ IssueDate: issue, Value: String(s.internal_dispatch_number) }] } : {}), ...((s.source?.customer_order_no || s.source?.order_no) ? { OrderReference: { IssueDate: s.source?.customer_order_date ? new Date(String(s.source.customer_order_date) + "T12:00:00+03:00").toISOString() : issue, Value: String(s.source.customer_order_no || s.source.order_no) } } : {}), LineExtensionAmount: Number(s.net_amount || 0), PayableAmount: Number(s.gross_amount || 0), KdvTotal: Number(s.vat_amount || 0), GeneralKDV1Total: Number(b["1"] || 0), GeneralKDV8Total: Number(b["8"] || 0), GeneralKDV10Total: Number(b["10"] || 0), GeneralKDV18Total: Number(b["18"] || 0), GeneralKDV20Total: Number(b["20"] || 0) };
+  const info: Record<string, unknown> = { UUID: crypto.randomUUID(), InvoiceType: String(s.invoice_type || "SATIS"), ...(Number(s.vat_rate) === 0 ? { TaxExemptionReasonInfo: { KDVExemptionReasonCode: String(s.vat_exemption_code || "") } } : {}), ...(archive ? {} : { InvoiceProfile: s.invoice_profile || "TEMELFATURA" }), InvoiceSerieOrNumber: String(s.invoice_serie), IssueDate: issue, CurrencyCode: "TRY", ExchangeRate: 1, ...(s.invoice_type === "IADE" && s.return_ref?.invoice_no ? { ReturnInvoiceInfo: [{ InvoiceNumber: String(s.return_ref.invoice_no), IssueDate: new Date(String(s.return_ref.date || s.issue_date) + "T12:00:00+03:00").toISOString() }] } : {}), ...(s.internal_dispatch_number ? { DespatchDocumentReference: [{ IssueDate: issue, Value: String(s.internal_dispatch_number) }] } : {}), ...((s.source?.customer_order_no || s.source?.order_no) ? { OrderReference: { IssueDate: s.source?.customer_order_date ? new Date(String(s.source.customer_order_date) + "T12:00:00+03:00").toISOString() : issue, Value: String(s.source.customer_order_no || s.source.order_no) } } : {}), LineExtensionAmount: Number(s.net_amount || 0), PayableAmount: Number(s.gross_amount || 0), KdvTotal: Number(s.vat_amount || 0), GeneralKDV1Total: Number(b["1"] || 0), GeneralKDV8Total: Number(b["8"] || 0), GeneralKDV10Total: Number(b["10"] || 0), GeneralKDV18Total: Number(b["18"] || 0), GeneralKDV20Total: Number(b["20"] || 0) };
   const inv = { InvoiceInfo: info, CompanyInfo: party(s.issuer), CustomerInfo: party(s.customer), InvoiceLines: lines, Notes: invoiceNotes(s) };
   if (xslt) (inv.InvoiceInfo as Record<string, unknown>).TemplateBase64String = xslt;
   return archive ? { ArchiveInvoice: inv } : { EInvoice: inv, CustomerAlias: s.customer_alias };
@@ -89,6 +90,80 @@ function financial(s: any) {
   return { currency: "TRY", vatRate: Number(s.vat_rate || 0), netAmount: Number(s.net_amount || 0), vatAmount: Number(s.vat_amount || 0), totalAmount: Number(s.gross_amount || 0), sourceCurrency: String(c.source_currency || s.currency || "TRY"), sourceNetAmount: Number(c.source_net_amount || s.net_amount || 0), currencyConversion: { rate: Number(c.rate || 1), rateDate: String(c.rate_date || s.issue_date || ""), requestedRateDate: String(c.requested_rate_date || ""), source: String(c.rate_source || ""), field: String(c.rate_field || "") }, lines: (Array.isArray(s.lines) ? s.lines : []).map((l: any) => ({ quoteItemId: String(l.quote_item_id || ""), code: String(l.product_code || ""), desc: String(l.description || ""), qty: Number(l.quantity || 0), unitPrice: Number(l.unit_price || 0), currency: "TRY", vatRate: Number(l.tax_rate || 0) })) };
 }
 
+// ---- Düzeltme faturaları: kur farkı (SATIS) ve tedarikçiye iade (IADE) ----
+const r2 = (n: number) => Math.round(n * 100) / 100;
+async function adjustPrepare(admin: any, uid: string, body: Record<string, any>, origin: string) {
+  const kind = String(body.kind || ""), partyType = String(body.partyType || ""), partyId = String(body.partyId || "");
+  if (!["kur_farki", "iade"].includes(kind)) return reply({ ok: false, error: "Düzeltme türü geçersiz." }, origin, 400);
+  if (!["customer", "supplier"].includes(partyType) || !partyId) return reply({ ok: false, error: "Cari seçilmedi." }, origin, 400);
+  const key = String(body.idempotencyKey || "").trim();
+  if (!key || key.length > 160) return reply({ ok: false, error: "idempotencyKey gerekli." }, origin, 400);
+  const issueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(body.issueDate || "")) ? String(body.issueDate) : new Date().toLocaleDateString("sv-SE", { timeZone: "Europe/Istanbul" });
+  const ref = obj(body.ref), refNo = String(ref.invoiceNo || "").trim().slice(0, 40), refDate = /^\d{4}-\d{2}-\d{2}$/.test(String(ref.date || "")) ? String(ref.date) : "";
+  if (kind === "iade" && (!refNo || !refDate)) return reply({ ok: false, error: "İade için iade edilen faturanın numarası ve tarihi gerekli." }, origin, 400);
+  const lines = (Array.isArray(body.lines) ? body.lines : []).slice(0, 100).map((l: any) => ({
+    quote_item_id: "", product_code: String(l.product_code || "").slice(0, 80), description: String(l.description || "").slice(0, 300),
+    quantity: Number(l.quantity), unit: String(l.unit || "Adet").slice(0, 10), unit_price: r2(Number(l.unit_price)), tax_rate: Number(l.tax_rate),
+  })).filter((l: any) => l.quantity > 0 && l.unit_price > 0 && [0, 1, 8, 10, 18, 20].includes(l.tax_rate) && (l.product_code || l.description));
+  if (!lines.length) return reply({ ok: false, error: "Geçerli satır yok." }, origin, 400);
+  const { data: existing } = await admin.from("e_documents").select("id,status,provider_metadata,document_type").eq("user_id", uid).eq("idempotency_key", key).maybeSingle();
+  if (existing) {
+    const rm = String(obj(existing.provider_metadata).remoteDraftUuid || "");
+    if (existing.status === "draft" && rm) { try { return reply({ ok: true, document: existing, html: await draftHtml(String(existing.document_type), rm) }, origin); } catch { /* aşağıda hata */ } }
+    return reply({ ok: false, error: "Bu düzeltme için zaten bir kayıt var (" + existing.status + ")." }, origin, 409);
+  }
+  const rows = await Promise.all(["godo:company", partyType === "customer" ? "godo:customers" : "godo:suppliers"].map(k => admin.from("kv_store").select("value").eq("user_id", uid).eq("key", k).maybeSingle()));
+  const company = obj(JSON.parse(rows[0].data?.value || "{}"));
+  const party = (JSON.parse(rows[1].data?.value || "[]") as any[]).find(x => String(x?.id || "") === partyId);
+  if (!party) return reply({ ok: false, error: "Cari bulunamadı." }, origin, 404);
+  const pick = (src: any, f: string[]) => Object.fromEntries(f.filter(k => src[k] !== undefined && src[k] !== null).map(k => [k, src[k]]));
+  const issuer = placed(pick(company, ["name", "legalName", "taxOffice", "taxNo", "address", "phone", "email", "website", "city", "district", "postalCode", "country"]));
+  const customer = placed({ ...pick(party, ["name", "taxOffice", "taxNo", "address", "phone", "email", "city", "district", "postalCode"]), legalName: String(party.name || ""), taxNo: String(party.taxNo || "").replace(/\D/g, "") });
+  const miss: string[] = [];
+  if (!issuer.city || !issuer.district) miss.push("şirket il/ilçe");
+  if (!customer.city || !customer.district) miss.push("cari il/ilçe (adresin sonunda İlçe / İl yazmalı)");
+  if (!/^\d{10,11}$/.test(customer.taxNo)) miss.push("cari VKN/TCKN");
+  if (miss.length) return reply({ ok: false, error: "Eksik bilgi: " + miss.join(", ") + "." }, origin);
+  const aliases = list(await nilvera("/general/GlobalCompany/Check/TaxNumber/" + encodeURIComponent(customer.taxNo) + "?globalUserType=Invoice")).map((x: any) => String(x?.Name || "").trim()).filter(Boolean);
+  const type = aliases.length ? "e_invoice" : "e_archive_invoice";
+  const serie = String((type === "e_archive_invoice" ? company.eArchiveSerie : company.eInvoiceSerie) || (type === "e_invoice" ? "GEF" : "")).trim().toUpperCase();
+  if (!/^[A-Z0-9]{3}$/.test(serie)) return reply({ ok: false, error: (type === "e_archive_invoice" ? "Alıcı e-Fatura mükellefi değil; e-Arşiv" : "e-Fatura") + " seri ön eki Ayarlar › Şirket Bilgileri’nde tanımlı değil." }, origin);
+  const buckets: Record<string, number> = {}; let net = 0, vat = 0;
+  for (const l of lines) { const n = r2(l.quantity * l.unit_price), v = r2(n * l.tax_rate / 100); net += n; vat += v; buckets[String(l.tax_rate)] = r2((buckets[String(l.tax_rate)] || 0) + v); }
+  net = r2(net); vat = r2(vat);
+  const rates = [...new Set(lines.map((l: any) => l.tax_rate))];
+  const notes = (Array.isArray(body.notes) ? body.notes : []).map((x: unknown) => String(x || "").slice(0, 300)).filter(Boolean).slice(0, 8);
+  if (kind === "kur_farki") notes.push("Vadesinde yapılmayan ödemelere yasal gecikme faizi uygulanacaktır.");
+  const snap: Record<string, any> = {
+    document_type: type, direction: "outbound", adjustment: { kind, partyType, partyId, ref: { invoiceNo: refNo || null, date: refDate || null, sourceId: String(ref.sourceId || "").slice(0, 120) || null } },
+    source: { kind: "adjustment" }, issuer, customer, issue_date: issueDate, currency: "TRY", vat_rate: rates.length === 1 ? rates[0] : null,
+    invoice_type: kind === "iade" ? "IADE" : "SATIS", invoice_profile: "TEMELFATURA", invoice_serie: serie, customer_alias: type === "e_invoice" ? aliases[0] : null,
+    net_amount: net, vat_amount: vat, gross_amount: r2(net + vat), vat_buckets: buckets, lines, custom_notes: notes,
+    return_ref: kind === "iade" ? { invoice_no: refNo, date: refDate } : null,
+  };
+  if (rates.includes(0)) return reply({ ok: false, error: "Düzeltme faturasında %0 KDV desteklenmiyor." }, origin, 400);
+  const { data: saved, error: saveErr } = await admin.from("e_documents").insert({
+    user_id: uid, document_type: type, direction: "outbound", source_kind: "adjustment", source_id: (kind + ":" + (snap.adjustment.ref.sourceId || refNo || partyId)).slice(0, 120),
+    source_revision: 1, status: "draft", idempotency_key: key, document_number: null, issue_date: issueDate, currency: "TRY", total_amount: snap.gross_amount, payload_snapshot: snap,
+  }).select("id,status,document_type,source_kind,source_id,payload_snapshot").single();
+  if (saveErr || !saved) return reply({ ok: false, error: "Düzeltme taslağı kaydedilemedi." }, origin, 500);
+  let created = "";
+  try {
+    let xslt = "";
+    try { const t = await admin.from("kv_store").select("value").eq("user_id", uid).eq("key", type === "e_archive_invoice" ? "godo:nilvera-xslt:earchive" : "godo:nilvera-xslt:einvoice").maybeSingle(); const raw = String(t.data?.value || ""); if (raw.includes("xsl:stylesheet")) { const by = new TextEncoder().encode(raw); let bin = ""; for (let i = 0; i < by.length; i += 32768) bin += String.fromCharCode(...by.subarray(i, i + 32768)); xslt = btoa(bin); } } catch { xslt = ""; }
+    const r = await nilvera(base(type) + "/Draft/Create", "POST", payload(snap, xslt));
+    created = String(r?.UUID || "").trim(); if (!UUID_RE.test(created)) throw new Error("Nilvera taslak kimliği dönmedi.");
+    const meta = { remoteDraftUuid: created, remoteDraftCreatedAt: new Date().toISOString() };
+    await admin.from("e_documents").update({ provider_metadata: meta, provider_key: "nilvera" }).eq("user_id", uid).eq("id", saved.id).eq("status", "draft");
+    await admin.from("e_document_events").upsert({ user_id: uid, document_id: saved.id, event_key: "remote-draft:" + created, event_type: "remote_draft_created", to_status: "draft", event_data: { provider: "nilvera", adjustment: kind } }, { onConflict: "document_id,event_key", ignoreDuplicates: true });
+    return reply({ ok: true, document: { ...saved, provider_metadata: meta }, html: await draftHtml(type, created) }, origin);
+  } catch (e) {
+    if (created) await dropDraft(type, created);
+    await admin.from("e_documents").delete().eq("user_id", uid).eq("id", saved.id).eq("status", "draft");
+    return reply({ ok: false, error: "Nilvera düzeltme faturasını kabul etmedi — " + errText(e) }, origin);
+  }
+}
+
 Deno.serve(async (req) => {
   const origin = req.headers.get("origin") || "";
   if (origin && !ORIGINS.has(origin)) return new Response("Origin not allowed", { status: 403 });
@@ -102,10 +177,11 @@ Deno.serve(async (req) => {
     if (authError || !who.user) return reply({ ok: false, error: "Matrix oturumu geçersiz." }, origin, 401);
     if (claims(jwt).aal !== "aal2") return reply({ ok: false, error: "e-Belge işlemi için iki adımlı doğrulama gerekli." }, origin, 403);
     const uid = who.user.id, body = obj(await req.json().catch(() => ({}))), action = String(body.action || ""), id = String(body.documentId || "").trim();
+    if (action === "adjust_prepare") return await adjustPrepare(admin, uid, body, origin);
     if (!UUID_RE.test(id)) return reply({ ok: false, error: "documentId gerekli." }, origin, 400);
     const event = (key: string, type: string, to: string) => admin.from("e_document_events").upsert({ user_id: uid, document_id: id, event_key: key, event_type: type, to_status: to, event_data: { provider: "nilvera" } }, { onConflict: "document_id,event_key", ignoreDuplicates: true });
     const { data: doc } = await admin.from("e_documents").select("id,status,direction,document_type,source_kind,source_id,payload_snapshot,provider_metadata").eq("user_id", uid).eq("id", id).maybeSingle();
-    if (!doc || doc.direction !== "outbound" || doc.source_kind !== "shipment" || !["e_invoice", "e_archive_invoice"].includes(doc.document_type)) return reply({ ok: false, error: "Fatura taslağı bulunamadı." }, origin, 404);
+    if (!doc || doc.direction !== "outbound" || !["shipment", "adjustment"].includes(doc.source_kind) || !["e_invoice", "e_archive_invoice"].includes(doc.document_type)) return reply({ ok: false, error: "Fatura taslağı bulunamadı." }, origin, 404);
     const type = String(doc.document_type), meta = obj(doc.provider_metadata), remote = String(meta.remoteDraftUuid || "");
 
     if (action === "discard") {
@@ -122,6 +198,7 @@ Deno.serve(async (req) => {
     if (action === "attach") {
       if (doc.status !== "draft") return reply({ ok: false, error: "Bu kayıt taslak durumunda değil." }, origin, 409);
       if (remote) { try { return reply({ ok: true, html: await draftHtml(type, remote), snapshot: doc.payload_snapshot, provider_metadata: meta }, origin); } catch { /* yeniden aç */ } }
+      if (doc.source_kind === "adjustment") return reply({ ok: false, error: "Bu düzeltme faturasının Nilvera taslağı açılamadı; Vazgeç deyip yeniden hazırlayın." }, origin);
       const snap = obj(doc.payload_snapshot);
       const [companyRow, customerRow, shipmentRow, cashRow] = await Promise.all(["godo:company", "godo:customers", "godo:shipments", "godo:cash-moves"].map(k => admin.from("kv_store").select("value").eq("user_id", uid).eq("key", k).maybeSingle()));
       const company = obj(JSON.parse(companyRow.data?.value || "{}"));
@@ -202,6 +279,10 @@ Deno.serve(async (req) => {
       const { data: done } = await admin.from("e_documents").update({ status: "submitted", document_number: number || null, submitted_at: now, attempt_count: 1, last_error: null, provider_metadata: m2 }).eq("user_id", uid).eq("id", id).select("id,status,document_type,provider_document_id,document_number,submitted_at").single();
       await event("submitted:" + remote, "provider_submitted", "submitted");
       let synced = false;
+      if (number && doc.source_kind === "adjustment") {
+        await admin.from("e_documents").update({ provider_metadata: { ...m2, sourceSyncStatus: "client" } }).eq("user_id", uid).eq("id", id);
+        return reply({ ok: true, document: done, sourceSynced: false, adjustment: true }, origin);
+      }
       if (number) {
         const out = await admin.rpc("matrix_sync_shipment_edocument_fx", { p_user_id: uid, p_shipment_id: String(doc.source_id), p_document_type: type, p_document_number: number, p_issue_date: String(snap.issue_date), p_invoice_snapshot: financial(snap) });
         synced = !out.error && out.data?.updated === true;

@@ -1230,6 +1230,7 @@ async function loadAll(){
   try{ const sh = await stGet('godo:shipments'); if(sh && sh.value) shipments = JSON.parse(sh.value); }catch(e){}
   try{ const dd = await stGet('godo:despatch-defaults'); if(dd && dd.value) despatchDefaults = JSON.parse(dd.value)||{}; }catch(e){}
   try{ const pv = await stGet('godo:purchase-invoices'); if(pv && pv.value) purchaseInvoices = JSON.parse(pv.value); }catch(e){}
+  try{ const av = await stGet('godo:adjustments'); if(av && av.value) adjustments = JSON.parse(av.value); }catch(e){}
   try{ const cm = await stGet('godo:cash-moves'); if(cm && cm.value) cashMoves = JSON.parse(cm.value); }catch(e){}
   try{ const fx = await stGet('godo:fx-rates'); if(fx && fx.value) fxRates = JSON.parse(fx.value); }catch(e){}
   try{ const as = await stGet('godo:acct-settings'); if(as && as.value) acctSettings = JSON.parse(as.value); }catch(e){}
@@ -3120,7 +3121,7 @@ function shipInvoiceCurrency(s){ const c=String(s.invoiceSnapshot?.currency||s.c
 function shipInvoiceNet(s){ const snap=s.invoiceSnapshot; return snap&&Number.isFinite(Number(snap.netAmount))?Number(snap.netAmount):shipNet(s); }
 function shipInvoiceVatRate(s){ const snap=s.invoiceSnapshot; return snap&&snap.vatRate!==undefined?Number(snap.vatRate)||0:(parseFloat(s.vatRate)||0); }
 function shipTotal(s){ if(s.invoiceSnapshot&&Number.isFinite(Number(s.invoiceSnapshot.totalAmount)))return Number(s.invoiceSnapshot.totalAmount);const v=shipIsInvoiced(s)?shipInvoiceVatRate(s):0;return shipInvoiceNet(s)*(1+v/100); }
-function shipPaid(s){ return (s.payments||[]).reduce((t,p)=>t+(parseFloat(p.amount)||0),0); }
+function shipPaid(s){ return (s.payments||[]).reduce((t,p)=>t+(parseFloat(p.amount)||0),0) + (typeof shipCredit==='function' ? shipCredit(s) : 0); }
 function invoiceNumberKey(value){ return String(value||'').trim().toLocaleUpperCase('tr-TR').replace(/[^A-Z0-9]/g,''); }
 function salesInvoiceNumberConflicts(){
   const map = new Map();
@@ -3998,10 +3999,12 @@ function fifoMoveCosts(productId){
 /* ---- Tedarikçi faturası ---- */
 function piNet(pi){ return (pi.lines||[]).reduce((t,l)=>t+(parseFloat(l.qty)||0)*(parseFloat(l.unitCost)||0),0); }
 function piTotal(pi){ return piNet(pi) * (1 + (parseFloat(pi.vatRate)||0)/100); }
-function piPaid(pi){ return (pi.payments||[]).reduce((t,p)=>t+(parseFloat(p.amount)||0),0); }
+function piPaid(pi){ return (pi.payments||[]).reduce((t,p)=>t+(parseFloat(p.amount)||0),0) + (typeof piCredit==='function' ? piCredit(pi) : 0); }
 function piDueDate(pi){
   if(pi.dueDateOverride) return pi.dueDateOverride;
-  const t = parseInt(pi.termDays);
+  let t = parseInt(pi.termDays);
+  if(isNaN(t)){ const po = (typeof purchaseOrders!=='undefined' ? purchaseOrders : []).find(x=>x.id===pi.poId); t = parseInt(po && po.paymentTermDays); }
+  if(isNaN(t)){ const sup = suppliers.find(x=>x.id===pi.supplierId); t = parseInt(sup && sup.paymentTermDays); }   // faturada vade yoksa SAS, sonra tedarikçi vadesi
   return (isNaN(t) || !pi.date) ? '' : addDaysStr(pi.date, t);
 }
 function piPayState(pi){
@@ -4188,7 +4191,7 @@ function saleItems(){
     const total = shipTotal(s), paid = shipPaid(s), q = quotesIndex.find(x=>x.id===s.orderId);
     return { kind:'sale', id:s.id, partyKey:(q&&q.customerId)||('n:'+foldTR(s.customer.name||'')), partyName:upperCompanyName(s.customer.name||'İsimsiz Müşteri'),
       docNo:s.invoiceNo||s.irsaliyeNo||'', date:s.invoiceDate, due:shipDueDate(s), cur:shipInvoiceCurrency(s), total, paid, remaining:Math.max(0,total-paid), state:shipPayState(s), booked:shipBooked(s), obj:s };
-  });
+  }).concat(adjSaleItems());
 }
 function receiptDebtItems(){
   const today=todayStr();
@@ -4270,7 +4273,128 @@ function inboundInvoiceHintFor(supplierId){
     return (vkn&&sv===vkn) || (!vkn&&key.length>=3&&foldTR(m.senderName||'').startsWith(key));
   });
 }
+/* ---- Nakit akışı tahmini ---- */
+let cfOpenWeek = null;
+function cfSettings(){ const a = acctSettings || (acctSettings = defaultAcctSettings()); a.cashflow = a.cashflow || { balance:'', balanceDate:'', fixed:[], countOverdue:true, weeks:13 }; a.cashflow.fixed = a.cashflow.fixed || []; return a.cashflow; }
+function cfMonday(d){ const x = new Date(d+'T00:00:00Z'), w = (x.getUTCDay()+6)%7; x.setUTCDate(x.getUTCDate()-w); return x.toISOString().slice(0,10); }
+function cfFixedDates(f, from, to){
+  const out = [], day = Math.min(28, Math.max(1, parseInt(f.day)||1));
+  let y = Number(from.slice(0,4)), m = Number(from.slice(5,7));
+  for(let i=0;i<8;i++){ const d = y+'-'+String(m).padStart(2,'0')+'-'+String(day).padStart(2,'0'); if(d>=from && d<=to) out.push(d); m++; if(m>12){ m=1; y++; } }
+  return out;
+}
+function cashflowModel(){
+  const cfg = cfSettings(), today = todayStr(), start = cfMonday(today), nW = Math.min(26, Math.max(4, parseInt(cfg.weeks)||13));
+  const weeks = Array.from({length:nW}, (_,k)=>{ const a = addDaysStr(start, 7*k); return { from:a, to:addDaysStr(a,6), inn:0, out:0, fixed:0, rows:[] }; });
+  const end = weeks[weeks.length-1].to;
+  const overdue = { inn:0, out:0, rows:[] }, undated = { inn:0, out:0, rows:[] }, later = { inn:0, out:0 }, missingFx = [];
+  const add = (i, dir)=>{
+    if(i.remaining <= 0.005) return;
+    const r = itemRate(i); if(r===null){ missingFx.push(i); return; }
+    const tl = round2(i.remaining*r), row = { dir, name:i.partyName, doc:i.estimated?'Fatura bekleniyor':i.docNo, due:i.due, tl, est:!!i.estimated };
+    if(!i.due){ undated[dir]+=tl; undated.rows.push(row); return; }
+    if(i.due < today){ overdue[dir]+=tl; overdue.rows.push(row); if(cfg.countOverdue){ weeks[0][dir]+=tl; weeks[0].rows.push({...row, late:true}); } return; }
+    if(i.due > end){ later[dir]+=tl; return; }
+    const w = weeks.find(w=>i.due>=w.from && i.due<=w.to); if(w){ w[dir]+=tl; w.rows.push(row); }
+  };
+  saleItems().forEach(i=>add(i,'inn'));
+  purchaseItems().forEach(i=>add(i,'out'));
+  cfg.fixed.forEach(f=>{ const amt = parseFloat(f.amount)||0; if(amt<=0) return;
+    cfFixedDates(f, today, end).forEach(d=>{ const w = weeks.find(w=>d>=w.from && d<=w.to); if(w){ w.fixed+=amt; w.rows.push({ dir:'fixed', name:f.name||'Sabit gider', doc:'Her ayın '+(parseInt(f.day)||1)+'. günü', due:d, tl:amt }); } }); });
+  // Başlangıç bakiyesi: girilen banka bakiyesi + o tarihten bugüne kaydedilen hareketler.
+  let bal = parseFloat(cfg.balance); const hasBal = Number.isFinite(bal);
+  let movedSince = 0;
+  if(hasBal && cfg.balanceDate){ cashMoves.filter(m=>(m.date||'') > cfg.balanceDate && (m.date||'') <= today).forEach(m=>{ const v = Number(cashMoveTL(m))||0; movedSince += m.kind==='in' ? v : -v; }); bal += movedSince; }
+  const opening = hasBal ? round2(bal) : null;
+  let run = hasBal ? bal : 0, minBal = null, minWeek = null;
+  weeks.forEach(w=>{ w.net = round2(w.inn - w.out - w.fixed); run += w.net; w.bal = round2(run); if(minBal===null || w.bal < minBal){ minBal = w.bal; minWeek = w; } w.rows.sort((a,b)=>(a.due||'').localeCompare(b.due||'')); });
+  return { cfg, weeks, overdue, undated, later, missingFx, opening, hasBal, movedSince, minBal, minWeek };
+}
+function cfNoTermCustomers(){
+  const open = new Map();
+  saleItems().filter(i=>i.remaining>0.005 && !i.due).forEach(i=>{ const c = customers.find(x=>String(x.id)===String(i.partyKey)); if(c) open.set(c.id, (open.get(c.id)||0) + (i.remaining*(itemRate(i)||0))); });
+  const withOrders = new Set(quotesIndex.filter(q=>['Siparişe Dönüştü','Fatura Kesildi'].includes(q.status)).map(q=>String(q.customerId||'')));
+  return customers.filter(c=>{ const t = parseInt(c.paymentTermDays); return isNaN(t) && (open.has(c.id) || withOrders.has(String(c.id)) || c.stage==='Müşteri'); })
+    .map(c=>({ c, open:open.get(c.id)||0 })).sort((a,b)=>b.open-a.open || String(a.c.name).localeCompare(String(b.c.name),'tr'));
+}
+function financePills(){
+  return `<span class="version-pill ${financeView==='receivable'?'active':''}" data-fin-view="receivable">Alacaklar</span><span class="version-pill ${financeView==='payable'?'active':''}" data-fin-view="payable">Borçlar</span><span class="version-pill ${financeView==='cashflow'?'active':''}" data-fin-view="cashflow">Nakit Akışı</span>`;
+}
+function renderCashflowPage(){
+  const M = cashflowModel(), cfg = M.cfg, noTerm = cfNoTermCustomers();
+  const tIn = M.weeks.reduce((t,w)=>t+w.inn,0), tOut = M.weeks.reduce((t,w)=>t+w.out+w.fixed,0);
+  const maxAbs = Math.max(1, ...M.weeks.map(w=>Math.abs(w.bal)));
+  const wl = w=>formatDate(w.from).slice(0,5)+' – '+formatDate(w.to).slice(0,5);
+  const cell = (n,c)=>n>0.005?`<span style="color:${c||'var(--ink)'};">${fmtTL(n)}</span>`:'<span style="color:var(--gray-300);">—</span>';
+  const dirLbl = { inn:'Tahsilat', out:'Ödeme', fixed:'Sabit gider' };
+  return `
+  <div class="panel" style="max-width:1160px;">
+    <div class="subhead-row" style="margin-bottom:4px;"><h2 style="margin:0;">Nakit Akışı</h2>
+      <div style="display:flex;gap:8px;align-items:center;">${financePills()}</div></div>
+    <p class="hint">Açık satış faturalarının vadesinde tahsil edileceği, alış faturalarının ve faturası beklenen mal kabullerin vadesinde ödeneceği, sabit giderlerin her ay aynı gün çıkacağı varsayımıyla haftalık tahmin. Henüz faturalanmamış siparişler dahil değil.</p>
+    <div class="grid3" style="margin-top:14px;align-items:end;">
+      <div class="field"><label>Banka bakiyesi (₺, tüm hesaplar)</label><input id="cf-bal" type="number" step="0.01" value="${escapeAttr(cfg.balance)}" placeholder="ör. 350000"></div>
+      <div class="field"><label>Bakiye tarihi</label><input id="cf-bal-date" type="date" value="${escapeAttr(cfg.balanceDate||todayStr())}"></div>
+      <div class="field"><label style="display:flex;gap:8px;align-items:center;text-transform:none;"><input type="checkbox" id="cf-overdue" ${cfg.countOverdue?'checked':''} style="width:auto;"> Vadesi geçmişleri bu haftaya say</label></div>
+    </div>
+    ${M.hasBal && cfg.balanceDate && cfg.balanceDate < todayStr() ? `<p class="hint" style="margin-top:-6px;">${formatDate(cfg.balanceDate)} bakiyesine o tarihten sonra kaydedilen hareketler eklendi (${M.movedSince>=0?'+':''}${fmtTL(M.movedSince)}). Bakiyeyi ara ara bankadan güncelle.</p>` : ''}
+    <div class="kpi-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));margin:12px 0 20px;">
+      <div class="kpi-card"><div class="kpi-label">Bugünkü Bakiye</div><div class="kpi-value" style="font-size:19px;">${M.hasBal?fmtTL(M.opening):'<span style="font-size:13px;color:var(--danger);">girilmedi</span>'}</div></div>
+      <div class="kpi-card"><div class="kpi-label">${M.weeks.length} Haftada Giriş</div><div class="kpi-value" style="font-size:19px;">${fmtTL(tIn)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">${M.weeks.length} Haftada Çıkış</div><div class="kpi-value" style="font-size:19px;">${fmtTL(tOut)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">En Düşük Bakiye</div><div class="kpi-value" style="font-size:19px;color:${M.minBal<0?'var(--danger)':'var(--ink)'};">${M.hasBal?fmtTL(M.minBal):'—'}</div><div class="kpi-sub">${M.minWeek?'hafta '+wl(M.minWeek):''}</div></div>
+    </div>
+    ${M.overdue.inn+M.overdue.out>0.005 ? `<div class="ready-note" style="margin-bottom:12px;${M.overdue.inn>0.005?'border-left-color:var(--danger);':''}">Vadesi geçmiş: <b>${fmtTL(M.overdue.inn)}</b> tahsilat bekleniyor, <b>${fmtTL(M.overdue.out)}</b> ödeme gecikmiş. ${cfg.countOverdue?'Hepsi bu haftaya sayıldı.':'Tabloya dahil edilmedi.'}</div>` : ''}
+    ${M.undated.inn+M.undated.out>0.005 ? `<div class="ready-note" style="margin-bottom:12px;border-left-color:var(--danger);"><b>Vadesi tanımsız</b> ${fmtTL(M.undated.inn)} alacak ve ${fmtTL(M.undated.out)} borç tahmine girmiyor. Aşağıdan carilere vade gün sayısı gir; faturalar otomatik vadelenir.</div>` : ''}
+    ${M.missingFx.length ? `<p class="hint" style="color:var(--danger);">${M.missingFx.length} belgede kur eksik olduğu için tahmine girmedi.</p>` : ''}
+    <table class="items-table"><thead><tr><th>Hafta</th><th class="num">Tahsilat</th><th class="num">Ödeme</th><th class="num">Sabit gider</th><th class="num">Net</th><th class="num">Bakiye</th><th style="width:26%;"></th></tr></thead><tbody>
+    ${M.weeks.map((w,k)=>{ const open = cfOpenWeek===w.from, pct = Math.round(Math.abs(w.bal)/maxAbs*100);
+      return `<tr data-cf-week="${w.from}" style="cursor:pointer;${k===0?'background:var(--paper-2);':''}"><td class="mono" style="font-size:12px;white-space:nowrap;">${open?'▾':'▸'} ${wl(w)}${k===0?' <span style="font-size:10px;color:var(--gray-500);">bu hafta</span>':''}</td>
+        <td class="num mono" style="font-size:12px;">${cell(w.inn)}</td><td class="num mono" style="font-size:12px;">${cell(w.out)}</td><td class="num mono" style="font-size:12px;">${cell(w.fixed)}</td>
+        <td class="num mono" style="font-size:12px;color:${w.net<0?'var(--danger)':'var(--ink)'};">${Math.abs(w.net)>0.005?(w.net>0?'+':'')+fmtTL(w.net):'—'}</td>
+        <td class="num mono" style="font-size:12px;font-weight:700;color:${M.hasBal&&w.bal<0?'var(--danger)':'var(--ink)'};">${M.hasBal?fmtTL(w.bal):'<span style="color:var(--gray-300);font-weight:400;">'+(w.bal>=0?'+':'')+fmt(w.bal)+'</span>'}</td>
+        <td><div style="height:8px;background:var(--paper-2);border-radius:2px;"><div style="height:8px;width:${pct}%;background:${w.bal<0?'var(--danger)':'var(--ink)'};border-radius:2px;opacity:.75;"></div></div></td></tr>
+        ${open ? (w.rows.length ? w.rows.map(r=>`<tr><td style="padding-left:26px;font-size:11.5px;color:var(--gray-500);">${r.due?formatDate(r.due):''}${r.late?' <span style="color:var(--danger);font-weight:700;">gecikmiş</span>':''}</td><td colspan="3" style="font-size:12px;">${escapeHtml(dirLbl[r.dir])} · <b>${escapeHtml(r.name)}</b> <span class="mono" style="color:var(--gray-500);">${escapeHtml(r.doc||'')}</span>${r.est?' <span style="font-size:10px;color:var(--danger);">TAHMİNİ</span>':''}</td><td class="num mono" style="font-size:12px;color:${r.dir==='inn'?'var(--ink)':'var(--danger)'};">${r.dir==='inn'?'+':'−'}${fmtTL(r.tl)}</td><td colspan="2"></td></tr>`).join('') : '<tr><td colspan="7" style="padding-left:26px;font-size:11.5px;color:var(--gray-500);">Bu hafta beklenen hareket yok.</td></tr>') : ''}`; }).join('')}
+    </tbody></table>
+    ${M.later.inn+M.later.out>0.005 ? `<p class="hint">${M.weeks.length} haftadan sonrası: ${fmtTL(M.later.inn)} tahsilat, ${fmtTL(M.later.out)} ödeme.</p>` : ''}
+
+    <div class="subhead" style="margin-top:28px;">Sabit Giderler (her ay)</div>
+    <p class="hint">Kira, maaş, SGK, mali müşavir, KDV/muhtasar ödemesi gibi her ay tekrar eden çıkışlar. Gün 1–28 arası.</p>
+    <table class="items-table" style="max-width:640px;"><thead><tr><th>Gider</th><th class="num">Tutar (₺)</th><th class="num">Ayın günü</th><th></th></tr></thead><tbody>
+      ${cfg.fixed.map((f,ix)=>`<tr><td><input data-cf-fx="${ix}|name" value="${escapeAttr(f.name||'')}" style="width:100%;"></td><td class="num"><input data-cf-fx="${ix}|amount" type="number" step="0.01" value="${escapeAttr(f.amount||'')}" style="width:130px;text-align:right;"></td><td class="num"><input data-cf-fx="${ix}|day" type="number" min="1" max="28" value="${escapeAttr(f.day||'')}" style="width:70px;text-align:right;"></td><td><span data-cf-fx-del="${ix}" style="font-size:10.5px;font-weight:700;color:var(--danger);cursor:pointer;">SİL</span></td></tr>`).join('')}
+      <tr><td colspan="4"><span id="cf-fx-add" class="link-btn" style="cursor:pointer;">+ Sabit gider ekle</span></td></tr>
+    </tbody></table>
+    <div class="actions-row" style="margin-top:12px;"><button class="btn btn-primary" id="cf-save">Kaydet ve yeniden hesapla</button></div>
+
+    ${noTerm.length ? `<div class="subhead" style="margin-top:28px;">Vadesi Tanımsız Cariler (${noTerm.length})</div>
+    <p class="hint">Sipariş vermiş ama cari kartında ödeme vadesi olmayan firmalar. Gün sayısını gir (peşin için 0); vadesiz faturaları bu güne göre vadelenir. Boş bıraktıkların değişmez.</p>
+    <table class="items-table" style="max-width:760px;"><thead><tr><th>Cari</th><th class="num">Vadesiz açık alacak</th><th class="num">Vade (gün)</th></tr></thead><tbody>
+      ${noTerm.map(x=>`<tr><td style="font-size:12px;">${escapeHtml(upperCompanyName(x.c.name||''))}</td><td class="num mono" style="font-size:12px;">${x.open>0.005?fmtTL(x.open):'—'}</td><td class="num"><input data-cf-term="${escapeAttr(x.c.id)}" type="number" min="0" max="365" placeholder="gün" style="width:80px;text-align:right;"></td></tr>`).join('')}
+    </tbody></table>
+    <div class="actions-row" style="margin-top:12px;"><button class="btn btn-primary" id="cf-terms-save">Vadeleri Kaydet</button></div>` : ''}
+  </div>`;
+}
+function attachCashflowHandlers(){
+  const cfg = cfSettings();
+  document.querySelectorAll('[data-cf-week]').forEach(el=>{ el.onclick = ()=>{ cfOpenWeek = cfOpenWeek===el.dataset.cfWeek ? null : el.dataset.cfWeek; render(); }; });
+  const collect = ()=>{
+    cfg.balance = document.getElementById('cf-bal').value; cfg.balanceDate = document.getElementById('cf-bal-date').value || todayStr();
+    cfg.countOverdue = document.getElementById('cf-overdue').checked;
+    document.querySelectorAll('[data-cf-fx]').forEach(inp=>{ const [ix,f] = inp.dataset.cfFx.split('|'); if(cfg.fixed[ix]) cfg.fixed[ix][f] = inp.value; });
+  };
+  const save = async ()=>{ collect(); cfg.fixed = cfg.fixed.filter(f=>String(f.name||'').trim() || parseFloat(f.amount)); await saveAcctSettings(); render(); };
+  const ov = document.getElementById('cf-overdue'); if(ov) ov.onchange = save;
+  const sv = document.getElementById('cf-save'); if(sv) sv.onclick = save;
+  const ad = document.getElementById('cf-fx-add'); if(ad) ad.onclick = ()=>{ collect(); cfg.fixed.push({ name:'', amount:'', day:'1' }); render(); };
+  document.querySelectorAll('[data-cf-fx-del]').forEach(el=>{ el.onclick = async ()=>{ collect(); cfg.fixed.splice(Number(el.dataset.cfFxDel),1); await saveAcctSettings(); render(); }; });
+  const ts = document.getElementById('cf-terms-save'); if(ts) ts.onclick = async ()=>{
+    let n = 0; document.querySelectorAll('[data-cf-term]').forEach(inp=>{ const v = inp.value.trim(); if(v==='') return; const d = parseInt(v); if(isNaN(d)||d<0) return; const c = customers.find(x=>String(x.id)===inp.dataset.cfTerm); if(c){ c.paymentTermDays = String(d); n++; } });
+    if(!n){ alert('Gün sayısı girilmedi.'); return; }
+    await saveCustomers(); render();
+  };
+}
 function renderFinancePage(){
+  if(financeView==='cashflow') return renderCashflowPage();
   const kind = financeView==='payable' ? 'purchase' : 'sale';
   const items = kind==='sale' ? saleItems() : purchaseItems();
   const groups = groupParties(items);
@@ -4285,7 +4409,7 @@ function renderFinancePage(){
   return `
   <div class="panel" style="max-width:1160px;">
     <div class="subhead-row" style="margin-bottom:4px;"><h2 style="margin:0;">Alacak / Borç</h2>
-      <div style="display:flex;gap:8px;align-items:center;"><button class="btn btn-primary" data-cash-new="in" style="padding:7px 12px;font-size:11.5px;">+ Gelen para</button><button class="btn btn-ghost" data-cash-new="out" style="padding:7px 12px;font-size:11.5px;">+ Giden para</button><span style="width:10px;"></span><span class="version-pill ${financeView==='receivable'?'active':''}" data-fin-view="receivable">Alacaklar</span><span class="version-pill ${financeView==='payable'?'active':''}" data-fin-view="payable">Borçlar</span></div></div>
+      <div style="display:flex;gap:8px;align-items:center;"><button class="btn btn-primary" data-cash-new="in" style="padding:7px 12px;font-size:11.5px;">+ Gelen para</button><button class="btn btn-ghost" data-cash-new="out" style="padding:7px 12px;font-size:11.5px;">+ Giden para</button><span style="width:10px;"></span>${financePills()}</div></div>
     <p class="hint">${kind==='sale' ? 'Müşteri bazında fatura, tahsilat ve vade dağılımı.' : 'Tedarikçi bazında alış faturası, ödeme ve ödeme takvimi.'} Tutarlar TL gösterilir (belge tarihindeki TCMB kuruyla), döviz tutarı altında ayrıca yazar. Rakamlar yalnızca fatura ve ${kind==='sale'?'tahsilat':'ödeme'} kayıtlarından hesaplanır.</p>
     ${kind==='purchase' && items.some(i=>i.estimated) ? `<div class="ready-note" style="margin-top:12px;"><b>${items.filter(i=>i.estimated).length} mal kabulün faturası bekleniyor.</b> Bu borçlar SAS fiyatı × gelen miktar + %20 KDV ile, mal kabul tarihindeki TCMB satış kuruyla tahmini olarak toplamlara dahil. Faturayı girince/yükleyince gerçek TL tutar geçerli olur.</div>` : ''}
     <div class="kpi-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));margin:16px 0 22px;">
@@ -4325,10 +4449,11 @@ function attachFinanceHandlers(){
   autoSyncFxRates();
   if(financeView==='payable' && !eDocumentRows.length && !attachFinanceHandlers.edocTried){ attachFinanceHandlers.edocTried=true; Promise.resolve(loadEDocumentCenter()).then(()=>{ if(activeTab==='finance') render(); }).catch(()=>{}); }
   document.querySelectorAll('[data-fin-view]').forEach(el=>{ el.onclick = ()=>{ financeView = el.dataset.finView; render(); }; });
+  if(financeView==='cashflow') attachCashflowHandlers();
   document.querySelectorAll('[data-cash-new]').forEach(el=>{ el.onclick = ()=>openCashMoveModal(el.dataset.cashNew); });
   document.querySelectorAll('[data-go-bank]').forEach(el=>{ el.onclick = ()=>{ activeTab='bank'; render(); }; });
   document.querySelectorAll('[data-bulk]').forEach(el=>{ el.onclick = ()=>{ const [k, key] = el.dataset.bulk.split('|'); openBulkPaymentModal(k, key); }; });
-  document.querySelectorAll('[data-fin-pay]').forEach(el=>{ el.onclick = ()=>{ const [k, id] = el.dataset.finPay.split('|'); if(k==='sale') openShipmentPaymentsModal(id); else if(id.startsWith('est:')) openPurchaseInvoiceModal(id.slice(4)); else openPurchasePaymentsModal(id); }; });
+  document.querySelectorAll('[data-fin-pay]').forEach(el=>{ el.onclick = ()=>{ const [k, id] = el.dataset.finPay.split('|'); if(k==='sale'){ if(id.startsWith('adj:')){ const it = saleItems().find(x=>x.id===id); if(it) openBulkPaymentModal('sale', it.partyKey); return; } openShipmentPaymentsModal(id); } else if(id.startsWith('est:')) openPurchaseInvoiceModal(id.slice(4)); else openPurchasePaymentsModal(id); }; });
   document.querySelectorAll('[data-fin-edit]').forEach(el=>{ el.onclick = ()=>{ const id=el.dataset.finEdit; if(id.startsWith('est:')) return openPurchaseInvoiceModal(id.slice(4)); const pi = purchaseInvoices.find(x=>x.id===id); if(pi) openPurchaseInvoiceModal(pi.poId, pi.id); }; });
 }
 function openBulkPaymentModal(kind, partyKey){
@@ -4368,7 +4493,7 @@ function openBulkPaymentModal(kind, partyKey){
     allocations.forEach(a=>{ const pay={ id:crypto.randomUUID(), date, amount:a.amount, method, reference, note }; a.item.obj.payments = (a.item.obj.payments||[]).concat([pay]); booked.push({ obj:a.item.obj, kind:isSale?'sale':'purchase', docNo:a.item.docNo, cur, amount:a.amount, payment:pay }); });
     const first = allocations[0].item; const mv = bookCashMoveForPayments(isSale?'in':'out', first.partyKey, first.partyName, booked, { date, method, reference, note });
     if(mv) await saveCashMoves();
-    if(isSale){ await saveShipments(); for(const oid of new Set(allocations.map(a=>a.item.obj.orderId))) await syncOrderPipelineStatus(oid); }
+    if(isSale){ await saveShipments(); if(allocations.some(a=>a.item.obj.kind==='kur_farki')) await saveAdjustments(); for(const oid of new Set(allocations.map(a=>a.item.obj.orderId).filter(Boolean))) await syncOrderPipelineStatus(oid); }
     else await savePurchaseInvoices();
     ov.remove(); render();
   };
@@ -4605,6 +4730,338 @@ function shipCogs(s){
   });
   return { tl:round2(tl), missing, unknown };
 }
+/* ---- Düzeltme belgeleri: kur farkı faturası, tedarikçiye iade, müşteriden iade ---- */
+let adjustments = [];
+async function saveAdjustments(){ await stSet('godo:adjustments', JSON.stringify(adjustments)); }
+const ADJ_LABEL = { kur_farki:'Kur Farkı Faturası', iade_supplier:'Tedarikçiye İade', iade_customer:'Müşteri İadesi' };
+function adjCreditTL(kind, refId){ return adjustments.filter(a=>a.kind===kind && a.refSourceId===refId && !a.cancelled).reduce((t,a)=>t+(Number(a.totalTL)||0),0); }
+function shipCredit(s){ const tl = adjCreditTL('iade_customer', s.id); if(!tl) return 0; const r = (shipInvoiceCurrency(s)==='₺') ? 1 : ((shipBooked(s)||{}).rate||0); return r ? tl/r : 0; }
+function piCredit(pi){ const tl = adjCreditTL('iade_supplier', pi.id); if(!tl) return 0; const r = (pi.currency||'€')==='₺' ? 1 : ((piBooked(pi)||{}).rate||0); return r ? tl/r : 0; }
+function adjPaid(a){ return (a.payments||[]).reduce((t,p)=>t+(parseFloat(p.amount)||0),0); }
+function adjSaleItems(){
+  return adjustments.filter(a=>a.kind==='kur_farki' && !a.cancelled).map(a=>{
+    const c = customers.find(x=>String(x.id)===String(a.partyId)), t = parseInt(c&&c.paymentTermDays);
+    const due = a.dueDateOverride || (isNaN(t) ? '' : addDaysStr(a.date, t)), total = Number(a.totalTL)||0, paid = adjPaid(a);
+    const state = paid >= total-0.01 ? 'paid' : (due && due < todayStr() ? 'overdue' : (paid>0?'partial':'waiting'));
+    return { kind:'sale', id:'adj:'+a.id, partyKey:a.partyId, partyName:upperCompanyName(a.partyName||''), docNo:a.invoiceNo||'Kur farkı', date:a.date, due, cur:'₺', total, paid, remaining:Math.max(0,total-paid), state, booked:{rate:1,rateDate:a.date,netTL:a.netTL,vatTL:a.vatTL,totalTL:total,vat:a.vatRate}, obj:a };
+  });
+}
+// Kur farkı adayları: EUR/USD bazlı TL faturalar; tahsilat günündeki TCMB satış kuru fatura kurundan yüksekse lehimize fark.
+function fxDiffCandidates(){
+  const done = new Set(adjustments.filter(a=>a.kind==='kur_farki' && !a.cancelled).map(a=>a.refSourceId));
+  return shipments.filter(s=>shipIsInvoiced(s) && s.invoiceSnapshot && s.invoiceSnapshot.currency==='TRY' && ['EUR','USD'].includes(String(s.invoiceSnapshot.sourceCurrency||'').toUpperCase()) && (s.payments||[]).length).map(s=>{
+    const snap = s.invoiceSnapshot, cur = snap.sourceCurrency.toUpperCase()==='EUR'?'€':'$', rInv = Number(snap.currencyConversion?.rate)||0, vat = Number(snap.vatRate)||0;
+    if(!rInv) return null;
+    let diff = 0, fxAmt = 0, missing = false; const rows = [];
+    (s.payments||[]).forEach(p=>{
+      const a = parseFloat(p.amount)||0; if(a<=0 || !p.date) return;
+      const rp = edocInvoiceRate(cur, p.date) || rateFor(cur, p.date, fxKind('sale'));
+      if(!rp){ missing = true; return; }
+      const fx = a/rInv, d = round2(fx*rp.rate - a); fxAmt += fx; diff += d; rows.push({ date:p.date, tl:a, fx, rate:rp.rate, rateDate:rp.date, diff:d });
+    });
+    const q = quotesIndex.find(x=>x.id===s.orderId);
+    return { s, partyId:(q&&q.customerId)||s.customer?.customerId||'', partyName:upperCompanyName(s.customer?.name||''), cur, rInv, vat, diff:round2(diff), fxAmt, rows, missing, done:done.has(s.id) };
+  }).filter(x=>x && x.rows.length).sort((a,b)=>b.diff-a.diff);
+}
+function adjJournal(from, to, inRange, ln, entries, stmt, payEntry){
+  adjustments.filter(a=>!a.cancelled).forEach(a=>{
+    const no = a.invoiceNo || a.id.slice(0,8), party = upperCompanyName(a.partyName||''), net = Number(a.netTL)||0, vat = Number(a.vatTL)||0, tot = Number(a.totalTL)||0;
+    if(inRange(a.date)){
+      if(a.kind==='kur_farki'){
+        entries.push({ date:a.date, no:'KF-'+no, source:no, desc:party+' — kur farkı faturası ('+(a.refInvoiceNo||'')+')', kind:'Kur Farkı Faturası', lines:[ ln('alicilar', tot, 0), ln('kurGelir', 0, net) ].concat(vat ? [ln('hesaplananKdv', 0, vat)] : []) });
+        stmt.push({ partyType:'Müşteri', party, date:a.date, docType:'Kur Farkı Faturası', docNo:no, cur:'₺', fx:tot, rate:1, debit:tot, credit:0 });
+      } else if(a.kind==='iade_supplier'){
+        entries.push({ date:a.date, no:'IF-'+no, source:no, desc:party+' — tedarikçiye iade ('+(a.refInvoiceNo||'')+')', kind:'İade Faturası', lines:[ ln('saticilar', tot, 0), ln('ticariMallar', 0, net) ].concat(vat ? [ln('hesaplananKdv', 0, vat)] : []) });
+        stmt.push({ partyType:'Tedarikçi', party, date:a.date, docType:'İade Faturası', docNo:no, cur:'₺', fx:tot, rate:1, debit:tot, credit:0 });
+      } else if(a.kind==='iade_customer'){
+        entries.push({ date:a.date, no:'MI-'+no, source:no, desc:party+' — müşteri iadesi ('+(a.refInvoiceNo||'')+')', kind:'Satış İadesi', lines:[ ln('satislar', net, 0) ].concat(vat ? [ln('indirilecekKdv', vat, 0)] : []).concat([ ln('alicilar', 0, tot) ]) });
+        stmt.push({ partyType:'Müşteri', party, date:a.date, docType:'Satış İadesi', docNo:no, cur:'₺', fx:tot, rate:1, debit:0, credit:tot });
+      }
+    }
+    if(a.kind==='kur_farki') (a.payments||[]).forEach((p,i)=>{ if(inRange(p.date)) payEntry('sale', a, p, i, party, { rate:1 }, '₺', a.date, no); });
+  });
+}
+function adjVatRows(from, to){
+  return adjustments.filter(a=>!a.cancelled && a.date>=from && a.date<=to && Number(a.vatTL)).map(a=>({
+    period:a.date.slice(0,7), type:a.kind==='iade_customer'?'İndirilecek':'Hesaplanan', date:a.date, no:a.invoiceNo||'', party:upperCompanyName(a.partyName||''), bk:{ netTL:Number(a.netTL)||0, vat:a.vatRate, vatTL:Number(a.vatTL)||0 }, label:ADJ_LABEL[a.kind] }));
+}
+function vatSummary(from, to){
+  const m = {}, g = p=>m[p] = m[p] || { saleNet:0, calc:0, purNet:0, ded:0, n:0 };
+  shipments.filter(s=>shipIsInvoiced(s) && s.invoiceDate>=from && s.invoiceDate<=to).forEach(s=>{ const bk = shipBooked(s); if(!bk) return; const x = g(s.invoiceDate.slice(0,7)); x.saleNet += bk.netTL; x.calc += bk.vatTL; x.n++; });
+  purchaseInvoices.filter(pi=>pi.date>=from && pi.date<=to).forEach(pi=>{ const bk = piBooked(pi); if(!bk) return; const x = g(pi.date.slice(0,7)); x.purNet += bk.netTL; x.ded += bk.vatTL; x.n++; });
+  adjustments.filter(a=>!a.cancelled && a.date>=from && a.date<=to).forEach(a=>{ const x = g(a.date.slice(0,7)), net = Number(a.netTL)||0, v = Number(a.vatTL)||0;
+    if(a.kind==='kur_farki'){ x.saleNet += net; x.calc += v; } else if(a.kind==='iade_supplier'){ x.purNet -= net; x.calc += v; } else { x.saleNet -= net; x.ded += v; } x.n++; });
+  let carry = 0;
+  return Object.keys(m).sort().map(p=>{ const x = m[p], diff = x.calc - x.ded - carry; const pay = Math.max(0, diff), next = Math.max(0, -diff); const row = { period:p, ...x, carryIn:carry, pay:round2(pay), carryOut:round2(next) }; carry = next; return row; });
+}
+
+/* ---- Minimal XLSX yazıcı (sıkıştırmasız ZIP) ---- */
+const CRC_T = (()=>{ const t = new Uint32Array(256); for(let n=0;n<256;n++){ let c=n; for(let k=0;k<8;k++) c = c&1 ? 0xEDB88320^(c>>>1) : c>>>1; t[n]=c>>>0; } return t; })();
+function crc32(b){ let c = 0xFFFFFFFF; for(let i=0;i<b.length;i++) c = CRC_T[(c^b[i])&255]^(c>>>8); return (c^0xFFFFFFFF)>>>0; }
+function zipStore(files){
+  const enc = new TextEncoder(), parts = [], central = []; let off = 0;
+  const u16 = n=>[n&255,(n>>>8)&255], u32 = n=>[n&255,(n>>>8)&255,(n>>>16)&255,(n>>>24)&255];
+  files.forEach(f=>{
+    const name = enc.encode(f.name), data = typeof f.data==='string' ? enc.encode(f.data) : f.data, crc = crc32(data);
+    const head = new Uint8Array([0x50,0x4b,3,4, ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(name.length), ...u16(0)]);
+    parts.push(head, name, data);
+    central.push(new Uint8Array([0x50,0x4b,1,2, ...u16(20), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(name.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(off)]), name);
+    off += head.length + name.length + data.length;
+  });
+  const cSize = central.reduce((t,x)=>t+x.length,0);
+  const end = new Uint8Array([0x50,0x4b,5,6, ...u16(0), ...u16(0), ...u16(files.length), ...u16(files.length), ...u32(cSize), ...u32(off), ...u16(0)]);
+  return new Blob([...parts, ...central, end], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+function xmlEsc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g,''); }
+function xlsxBlob(sheets){
+  const col = i=>{ let s=''; i++; while(i>0){ const m=(i-1)%26; s=String.fromCharCode(65+m)+s; i=Math.floor((i-1)/26); } return s; };
+  const NUM = /^-?\d{1,15}(,\d{1,6})?$/;
+  const sheetXml = rows=>{
+    const widths = []; rows.forEach(r=>r.forEach((v,i)=>{ widths[i] = Math.min(60, Math.max(widths[i]||8, String(v==null?'':v).length+2)); }));
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>${widths.length?'<cols>'+widths.map((w,i)=>`<col min="${i+1}" max="${i+1}" width="${w}" customWidth="1"/>`).join('')+'</cols>':''}<sheetData>`+
+      rows.map((r,ri)=>`<row r="${ri+1}">`+r.map((v,ci)=>{ const ref = col(ci)+(ri+1), st = ri===0 ? ' s="1"' : '';
+        if(typeof v==='number' && isFinite(v)) return `<c r="${ref}"${ri===0?st:' s="2"'}><v>${v}</v></c>`;
+        const t = v==null ? '' : String(v); if(!t) return '';
+        if(ri>0 && NUM.test(t) && !/^0\d/.test(t)) return `<c r="${ref}" s="2"><v>${Number(t.replace(',','.'))}</v></c>`;
+        return `<c r="${ref}" t="inlineStr"${st}><is><t xml:space="preserve">${xmlEsc(t)}</t></is></c>`; }).join('')+`</row>`).join('')+`</sheetData></worksheet>`;
+  };
+  const safeName = (n,i)=>xmlEsc(String(n).replace(/[\\\/\?\*\[\]:]/g,' ').slice(0,31)||('Sayfa'+(i+1)));
+  const files = [
+    { name:'[Content_Types].xml', data:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((s,i)=>`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}</Types>` },
+    { name:'_rels/.rels', data:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>` },
+    { name:'xl/workbook.xml', data:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheets.map((s,i)=>`<sheet name="${safeName(s.name,i)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join('')}</sheets></workbook>` },
+    { name:'xl/_rels/workbook.xml.rels', data:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((s,i)=>`<Relationship Id="rId${i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join('')}<Relationship Id="rId${sheets.length+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>` },
+    { name:'xl/styles.xml', data:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.00"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE8E8E8"/></patternFill></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>` },
+  ].concat(sheets.map((s,i)=>({ name:`xl/worksheets/sheet${i+1}.xml`, data:sheetXml(s.rows) })));
+  return zipStore(files);
+}
+function downloadBlob(name, blob){ const url = URL.createObjectURL(blob), a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url), 1000); }
+function accountantPackage(from, to){
+  const j = buildJournal(from, to), vs = vatSummary(from, to);
+  const sales = [['Tarih','Fatura No','Müşteri','Belge','Para Birimi','Döviz Net','Kur','Matrah (TL)','KDV %','KDV (TL)','Toplam (TL)','Tahsil Edilen (TL)','Kalan (TL)','Vade']];
+  shipments.filter(s=>shipIsInvoiced(s) && s.invoiceDate>=from && s.invoiceDate<=to).sort((a,b)=>a.invoiceDate.localeCompare(b.invoiceDate)).forEach(s=>{ const bk = shipBooked(s); if(!bk) return; const snap = s.invoiceSnapshot||{};
+    const paid = shipPaid(s)*(shipInvoiceCurrency(s)==='₺'?1:bk.rate);
+    sales.push([formatDate(s.invoiceDate), s.invoiceNo||'', upperCompanyName(s.customer.name||''), 'Satış Faturası', snap.sourceCurrency||shipInvoiceCurrency(s), round2(Number(snap.sourceNetAmount)||shipNet(s)), Number(snap.currencyConversion?.rate||bk.rate)||'', bk.netTL, bk.vat, bk.vatTL, bk.totalTL, round2(paid), round2(Math.max(0,bk.totalTL-paid)), shipDueDate(s)?formatDate(shipDueDate(s)):'']); });
+  adjustments.filter(a=>!a.cancelled && a.kind!=='iade_supplier' && a.date>=from && a.date<=to).forEach(a=>{ const sg = a.kind==='iade_customer' ? -1 : 1;
+    sales.push([formatDate(a.date), a.invoiceNo||'', upperCompanyName(a.partyName||''), ADJ_LABEL[a.kind]+(a.refInvoiceNo?' ('+a.refInvoiceNo+')':''), 'TRY', '', '', sg*a.netTL, a.vatRate, sg*a.vatTL, sg*a.totalTL, a.kind==='kur_farki'?round2(adjPaid(a)):'', a.kind==='kur_farki'?round2(Math.max(0,a.totalTL-adjPaid(a))):'', '']); });
+  const purch = [['Tarih','Fatura No','Tedarikçi','Belge','Para Birimi','Döviz Net','Kur','Matrah (TL)','KDV %','KDV (TL)','Toplam (TL)','Ödenen (TL)','Kalan (TL)','Vade']];
+  purchaseInvoices.filter(pi=>pi.date>=from && pi.date<=to).sort((a,b)=>a.date.localeCompare(b.date)).forEach(pi=>{ const bk = piBooked(pi); if(!bk) return; const paid = piPaid(pi)*bk.rate;
+    purch.push([formatDate(pi.date), pi.invoiceNo||'', supplierName(pi.supplierId)||'', 'Alış Faturası', pi.currency||'€', round2(piNet(pi)), bk.rate, bk.netTL, bk.vat, bk.vatTL, bk.totalTL, round2(paid), round2(Math.max(0,bk.totalTL-paid)), piDueDate(pi)?formatDate(piDueDate(pi)):'']); });
+  adjustments.filter(a=>!a.cancelled && a.kind==='iade_supplier' && a.date>=from && a.date<=to).forEach(a=>purch.push([formatDate(a.date), a.invoiceNo||'', upperCompanyName(a.partyName||''), 'İade Faturası ('+(a.refInvoiceNo||'')+')', 'TRY', '', '', -a.netTL, a.vatRate, -a.vatTL, -a.totalTL, '', '', '']));
+  const money = [['Tarih','Yön','Cari','Belge No','Yöntem','Referans','Tutar','Para Birimi','TL Karşılığı','Not']];
+  cashMoves.filter(m=>(m.date||'')>=from && (m.date||'')<=to).sort((a,b)=>(a.date||'').localeCompare(b.date||'')).forEach(m=>money.push([formatDate(m.date), m.kind==='in'?'Gelen':'Giden', m.partyName||'', (m.allocations||[]).map(x=>x.docNo).filter(Boolean).join(', '), m.method||'', m.reference||'', Number(m.amount)||0, m.currency||'₺', round2(Number(cashMoveTL(m))||0), m.note||'']));
+  const vat = [['Dönem','Satış Matrahı (TL)','Hesaplanan KDV (TL)','Alış Matrahı (TL)','İndirilecek KDV (TL)','Önceki Aydan Devreden (TL)','Ödenecek KDV (TL)','Sonraki Aya Devreden (TL)']].concat(vs.map(r=>[r.period, round2(r.saleNet), round2(r.calc), round2(r.purNet), round2(r.ded), round2(r.carryIn), r.pay, r.carryOut]));
+  const info = [['Godo Matrix — Mali Müşavir Paketi'],['Dönem', formatDate(from)+' – '+formatDate(to)],['Oluşturma', new Date().toLocaleString('tr-TR')],['Not','Tutarlar Matrix kayıtlarından üretilmiştir; devreden KDV yalnızca bu dönemdeki Matrix kayıtlarına göredir. Hesap kodları müşavirle teyit edilmelidir.'],['Yevmiye dengesi', Math.abs(j.totals.debit-j.totals.credit)<0.01 ? 'Tutuyor' : 'FARK '+fmt(Math.abs(j.totals.debit-j.totals.credit))]];
+  return xlsxBlob([
+    { name:'Bilgi', rows:info }, { name:'KDV Özeti', rows:vat }, { name:'Satış Faturaları', rows:sales }, { name:'Alış Faturaları', rows:purch },
+    { name:'Tahsilat-Ödeme', rows:money }, { name:'KDV Dökümü', rows:vatCsvRows(from, to) }, { name:'Yevmiye', rows:journalCsvRows(j.entries) },
+    { name:'Cari Ekstre', rows:statementCsvRows(j.stmt) }, { name:'Stok Değer', rows:stockValueCsvRows() },
+  ]);
+}
+
+/* ---- Düzeltme faturası arayüzü ---- */
+function adjSectionHtml(from, to){
+  const vs = vatSummary(from, to), cands = fxDiffCandidates();
+  const tl = n=>Math.abs(n)>0.005 ? fmtTL(n) : '<span style="color:var(--gray-300);">—</span>';
+  const list = adjustments.slice().sort((a,b)=>(b.date||'').localeCompare(a.date||''));
+  return `
+    <div class="section-div"></div>
+    <div class="subhead">KDV Özeti</div>
+    <p class="hint">Seçili dönemde Matrix'teki satış, alış ve düzeltme faturalarından. Devreden KDV yalnızca bu dönemin kayıtlarına göre hesaplanır; beyannamedeki devreden tutarla müşavir karşılaştırmalı.</p>
+    ${vs.length ? `<table class="items-table"><thead><tr><th>Dönem</th><th class="num">Satış matrahı</th><th class="num">Hesaplanan KDV</th><th class="num">Alış matrahı</th><th class="num">İndirilecek KDV</th><th class="num">Önceki aydan devreden</th><th class="num">Ödenecek</th><th class="num">Sonraki aya devreden</th></tr></thead><tbody>
+      ${vs.map(r=>`<tr><td class="mono" style="font-size:12px;">${r.period.slice(5)}.${r.period.slice(0,4)}</td><td class="num mono" style="font-size:12px;">${tl(r.saleNet)}</td><td class="num mono" style="font-size:12px;">${tl(r.calc)}</td><td class="num mono" style="font-size:12px;">${tl(r.purNet)}</td><td class="num mono" style="font-size:12px;">${tl(r.ded)}</td><td class="num mono" style="font-size:12px;">${tl(r.carryIn)}</td><td class="num mono" style="font-size:12px;font-weight:700;color:${r.pay>0?'var(--danger)':'var(--ink)'};">${tl(r.pay)}</td><td class="num mono" style="font-size:12px;">${tl(r.carryOut)}</td></tr>`).join('')}
+    </tbody></table>` : '<p class="hint">Seçili dönemde KDV\'li belge yok.</p>'}
+
+    <div class="section-div"></div>
+    <div class="subhead">Kur Farkı</div>
+    <p class="hint">Döviz bazlı (EUR/USD) teklif edilip TL kesilen faturalarda, tahsilat günündeki TCMB döviz satış kuru fatura kurundan yüksekse aradaki fark. Fark KDV dahil kabul edilir; kur farkı faturası faturanın KDV oranıyla kesilir. Müşteriyle sözleşmede kur farkı şartı yoksa kesme.</p>
+    ${cands.length ? `<table class="items-table"><thead><tr><th>Fatura</th><th>Müşteri</th><th class="num">Tahsil edilen</th><th class="num">Döviz karşılığı</th><th class="num">Fatura kuru</th><th class="num">Fark (KDV dahil)</th><th></th></tr></thead><tbody>
+      ${cands.map((c,ix)=>`<tr><td class="mono" style="font-size:12px;">${escapeHtml(c.s.invoiceNo||'')}<div style="font-size:10.5px;color:var(--gray-500);">${formatDate(c.s.invoiceDate)}</div></td><td style="font-size:12px;">${escapeHtml(c.partyName)}</td>
+        <td class="num mono" style="font-size:12px;">${fmtTL(c.rows.reduce((t,r)=>t+r.tl,0))}<div style="font-size:10.5px;color:var(--gray-500);">${c.rows.length} tahsilat</div></td><td class="num mono" style="font-size:12px;">${c.cur} ${fmt(c.fxAmt)}</td><td class="num mono" style="font-size:12px;">${c.rInv.toLocaleString('tr-TR',{minimumFractionDigits:4})}</td>
+        <td class="num mono" style="font-size:12px;font-weight:700;color:${c.diff>0?'var(--ink)':'var(--gray-500)'};">${c.diff>0?'+':''}${fmtTL(c.diff)}${c.missing?'<div style="font-size:10.5px;color:var(--danger);">kur eksik</div>':''}</td>
+        <td style="white-space:nowrap;">${c.done?'<span style="font-size:10.5px;color:var(--gray-500);">KESİLDİ</span>':c.diff>=1?`<span data-kf="${ix}" style="font-size:10.5px;font-weight:700;color:var(--ink);cursor:pointer;">KUR FARKI FATURASI</span>`:''}</td></tr>`).join('')}
+    </tbody></table>` : '<p class="hint">Tahsilatı yapılmış döviz bazlı TL fatura yok.</p>'}
+
+    <div class="section-div"></div>
+    <div class="subhead-row"><div class="subhead" style="margin:0;">İadeler ve Düzeltme Faturaları</div>
+      <div style="display:flex;gap:8px;"><button class="btn btn-ghost" id="adj-ret-sup" style="padding:7px 12px;font-size:11.5px;">+ Tedarikçiye iade faturası</button><button class="btn btn-ghost" id="adj-ret-cus" style="padding:7px 12px;font-size:11.5px;">+ Müşteri iadesi kaydet</button></div></div>
+    <p class="hint">Tedarikçiye iade: Matrix'ten Nilvera'ya İADE tipli e-Fatura kesilir, tedarikçi borcundan düşülür ve stoktan çıkar. Müşteri iadesi: müşterinin sana kestiği iade faturası kaydedilir; alacaktan düşülür ve istersen stoğa geri girer.</p>
+    ${list.length ? `<table class="items-table"><thead><tr><th>Tarih</th><th>Tür</th><th>Belge</th><th>Cari</th><th>İlgili fatura</th><th class="num">Matrah</th><th class="num">KDV</th><th class="num">Toplam</th><th></th></tr></thead><tbody>
+      ${list.map(a=>`<tr style="${a.cancelled?'opacity:.45;text-decoration:line-through;':''}"><td class="mono" style="font-size:12px;">${formatDate(a.date)}</td><td style="font-size:12px;">${escapeHtml(ADJ_LABEL[a.kind]||a.kind)}</td><td class="mono" style="font-size:12px;">${escapeHtml(a.invoiceNo||'—')}</td><td style="font-size:12px;">${escapeHtml(upperCompanyName(a.partyName||''))}</td><td class="mono" style="font-size:12px;">${escapeHtml(a.refInvoiceNo||'')}</td>
+        <td class="num mono" style="font-size:12px;">${fmtTL(a.netTL)}</td><td class="num mono" style="font-size:12px;">${fmtTL(a.vatTL)}</td><td class="num mono" style="font-size:12px;font-weight:700;">${fmtTL(a.totalTL)}</td>
+        <td>${a.kind==='iade_customer' && !a.cancelled ? `<span data-adj-cancel="${a.id}" style="font-size:10.5px;font-weight:700;color:var(--danger);cursor:pointer;">İPTAL</span>` : ''}</td></tr>`).join('')}
+    </tbody></table>` : '<p class="hint">Henüz iade ya da kur farkı faturası yok.</p>'}`;
+}
+function attachAdjHandlers(){
+  const cands = fxDiffCandidates();
+  document.querySelectorAll('[data-kf]').forEach(el=>{ el.onclick = ()=>openKurFarkiModal(cands[Number(el.dataset.kf)]); });
+  const rs = document.getElementById('adj-ret-sup'); if(rs) rs.onclick = ()=>openSupplierReturnModal();
+  const rc = document.getElementById('adj-ret-cus'); if(rc) rc.onclick = ()=>openCustomerReturnModal();
+  document.querySelectorAll('[data-adj-cancel]').forEach(el=>{ el.onclick = async ()=>{
+    const a = adjustments.find(x=>x.id===el.dataset.adjCancel); if(!a) return;
+    if(!confirm('Bu müşteri iadesi kaydı iptal edilsin mi? Alacak eski hâline döner; stoğa girdiysen stok hareketi de geri alınır.')) return;
+    a.cancelled = true; a.cancelledAt = new Date().toISOString();
+    const before = stockMoves.length; stockMoves = stockMoves.filter(m=>m.adjustmentId!==a.id);
+    await saveAdjustments(); if(stockMoves.length!==before) await saveStockMoves(); render();
+  }; });
+}
+// Nilvera taslağı → önizleme → onay → kesim. Başarılıysa onSent(document) çağrılır.
+async function adjNilveraFlow(ov, body, onSent){
+  const box = ov.querySelector('#adj-flow'), btns = ov.querySelectorAll('button'); btns.forEach(b=>b.disabled = true);
+  box.innerHTML = '<p class="hint">Nilvera taslağı hazırlanıyor…</p>';
+  let res;
+  try{ const { data, error } = await (await ensureFreshSession(), sb.functions).invoke('einvoice-draft', { body:{ action:'adjust_prepare', ...body } }); res = data; if(error && !data) throw error; }
+  catch(e){ box.innerHTML = `<p class="hint" style="color:var(--danger);">${escapeHtml(e.message||'Bağlantı hatası')}</p>`; btns.forEach(b=>b.disabled=false); return; }
+  if(!res || !res.ok){ box.innerHTML = `<p class="hint" style="color:var(--danger);">${escapeHtml((res&&res.error)||'Taslak hazırlanamadı.')}</p>`; btns.forEach(b=>b.disabled=false); return; }
+  const doc = res.document;
+  ov.querySelector('.adj-form').style.display = 'none';
+  box.innerHTML = `<p class="hint">Nilvera önizlemesi — ${doc.document_type==='e_invoice'?'e-Fatura':'e-Arşiv'}. Kontrol et; onaylarsan GİB'e gönderilir ve geri alınamaz.</p>
+    <iframe sandbox="" style="width:100%;height:62vh;border:1px solid var(--hairline-strong);background:#fff;" srcdoc="${escapeAttr(sandboxIncomingEDocumentHtml(res.html))}"></iframe>
+    <div class="actions-row" style="margin-top:12px;"><button class="btn btn-primary" id="adj-send">Onayla ve faturayı kes</button><button class="btn btn-ghost" id="adj-discard">Vazgeç (taslağı sil)</button></div><div id="adj-msg"></div>`;
+  const msg = t=>{ box.querySelector('#adj-msg').innerHTML = `<p class="hint" style="color:var(--danger);">${escapeHtml(t)}</p>`; };
+  box.querySelector('#adj-discard').onclick = async ()=>{ try{ await (await ensureFreshSession(), sb.functions).invoke('einvoice-draft', { body:{ action:'discard', documentId:doc.id } }); }catch(e){} ov.remove(); };
+  box.querySelector('#adj-send').onclick = async ()=>{
+    const v = prompt('Fatura GİB\'e gönderilecek ve geri alınamaz.\nDevam etmek için KES yaz:'); if(!v || v.trim().toLocaleUpperCase('tr-TR')!=='KES') return;
+    box.querySelectorAll('button').forEach(b=>b.disabled=true);
+    try{
+      const { data, error } = await (await ensureFreshSession(), sb.functions).invoke('einvoice-draft', { body:{ action:'send', documentId:doc.id, confirmSend:true } });
+      if(!data || !data.ok){ msg((data&&data.error)||(error&&error.message)||'Kesilemedi.'); if(!(data&&data.uncertain)) box.querySelectorAll('button').forEach(b=>b.disabled=false); return; }
+      await onSent(data.document||{}, doc); ov.remove(); render();
+      alert('Fatura kesildi'+(data.document&&data.document.document_number?': '+data.document.document_number:'. Numara birkaç dakika içinde e-Belgeler\'de görünecek.'));
+    }catch(e){ msg(e.message||'Bağlantı hatası — e-Belgeler\'den durumu kontrol et, tekrar gönderme.'); }
+  };
+}
+function adjRecord(kind, base, sentDoc, draftDoc){
+  const snap = draftDoc.payload_snapshot || {};
+  const a = { id:crypto.randomUUID(), kind, createdAt:new Date().toISOString(), date:snap.issue_date||todayStr(), invoiceNo:sentDoc.document_number||'', eDocumentId:draftDoc.id,
+    netTL:Number(snap.net_amount)||0, vatTL:Number(snap.vat_amount)||0, totalTL:Number(snap.gross_amount)||0, vatRate:snap.vat_rate, lines:snap.lines||[], payments:[], ...base };
+  adjustments.push(a); return a;
+}
+function openKurFarkiModal(c){
+  if(!c) return;
+  const gross0 = round2(c.diff), refNo = c.s.invoiceNo||'';
+  const ov = openSimpleModal(`
+    <h2>Kur Farkı Faturası — ${escapeHtml(c.partyName)}</h2>
+    <div class="adj-form">
+    <table class="items-table" style="margin-bottom:12px;"><thead><tr><th>Tahsilat</th><th class="num">TL</th><th class="num">${c.cur} karşılığı</th><th class="num">Tahsilat kuru</th><th class="num">Fark</th></tr></thead><tbody>
+      ${c.rows.map(r=>`<tr><td class="mono" style="font-size:12px;">${formatDate(r.date)}</td><td class="num mono" style="font-size:12px;">${fmt(r.tl)}</td><td class="num mono" style="font-size:12px;">${fmt(r.fx)}</td><td class="num mono" style="font-size:12px;">${r.rate.toLocaleString('tr-TR',{minimumFractionDigits:4})}<div style="font-size:10px;color:var(--gray-500);">${formatDate(r.rateDate)}</div></td><td class="num mono" style="font-size:12px;">${fmt(r.diff)}</td></tr>`).join('')}
+    </tbody></table>
+    <div class="grid3"><div class="field"><label>Fatura tarihi</label><input id="kf-date" type="date" value="${todayStr()}"></div>
+      <div class="field mono"><label>Fark (KDV dahil, TL)</label><input id="kf-gross" type="number" step="0.01" value="${gross0.toFixed(2)}"></div>
+      <div class="field mono"><label>KDV %</label><input id="kf-vat" type="number" value="${c.vat||20}"></div></div>
+    <p class="hint" id="kf-calc"></p>
+    <div class="field"><label>Fatura notu</label><textarea id="kf-note" rows="3">${escapeHtml(refNo+' no.lu '+formatDate(c.s.invoiceDate)+' tarihli faturanın kur farkıdır. Fatura kuru 1 '+(c.cur==='€'?'EUR':'USD')+' = '+c.rInv.toLocaleString('tr-TR',{minimumFractionDigits:4})+' TL; tahsilat günlerindeki TCMB döviz satış kuru esas alınmıştır.')}</textarea></div>
+    <div class="actions-row" style="margin-top:12px;"><button class="btn btn-primary" id="kf-go">Nilvera taslağını hazırla</button><button class="btn btn-ghost" id="kf-cancel">Vazgeç</button></div>
+    </div><div id="adj-flow"></div>`, 760);
+  const calc = ()=>{ const g = parseFloat(ov.querySelector('#kf-gross').value)||0, v = parseFloat(ov.querySelector('#kf-vat').value)||0, n = round2(g/(1+v/100)); ov.querySelector('#kf-calc').textContent = 'Matrah '+fmtTL(n)+' + KDV '+fmtTL(round2(n*v/100))+' = '+fmtTL(round2(n+round2(n*v/100))); return { g, v, n }; };
+  ov.querySelectorAll('#kf-gross,#kf-vat').forEach(i=>i.oninput = calc); calc();
+  ov.querySelector('#kf-cancel').onclick = ()=>ov.remove();
+  ov.querySelector('#kf-go').onclick = ()=>{
+    const { v, n } = calc(); if(!(n>0)){ alert('Tutar sıfırdan büyük olmalı.'); return; }
+    if(!c.partyId){ alert('Bu sevkiyat bir cari kartına bağlı değil.'); return; }
+    const body = { kind:'kur_farki', partyType:'customer', partyId:c.partyId, issueDate:ov.querySelector('#kf-date').value, idempotencyKey:'kf:'+c.s.id+':'+Date.now(),
+      ref:{ invoiceNo:refNo, date:c.s.invoiceDate, sourceId:c.s.id }, lines:[{ product_code:'KUR FARKI', description:refNo+' faturası kur farkı', quantity:1, unit:'Adet', unit_price:n, tax_rate:v }], notes:[ov.querySelector('#kf-note').value.trim()] };
+    adjNilveraFlow(ov, body, async (sent, draft)=>{ adjRecord('kur_farki', { partyType:'customer', partyId:c.partyId, partyName:c.partyName, refSourceId:c.s.id, refInvoiceNo:refNo, refDate:c.s.invoiceDate }, sent, draft); await saveAdjustments(); });
+  };
+}
+function openSupplierReturnModal(){
+  const pis = purchaseInvoices.filter(pi=>pi.invoiceNo && (pi.lines||[]).length).sort((a,b)=>(b.date||'').localeCompare(a.date||''));
+  if(!pis.length){ alert('Kalemli tedarikçi faturası yok.'); return; }
+  const ov = openSimpleModal(`
+    <h2>Tedarikçiye İade Faturası</h2>
+    <div class="adj-form">
+    <div class="grid3"><div class="field" style="grid-column:span 2;"><label>İade edilen alış faturası</label><select id="rs-pi">${pis.map(pi=>`<option value="${pi.id}">${escapeHtml(pi.invoiceNo)} · ${escapeHtml(supplierName(pi.supplierId)||'')} · ${formatDate(pi.date)}</option>`).join('')}</select></div>
+      <div class="field"><label>İade faturası tarihi</label><input id="rs-date" type="date" value="${todayStr()}"></div></div>
+    <div id="rs-lines"></div>
+    <label style="display:flex;gap:8px;align-items:center;font-size:12.5px;margin:10px 0;"><input type="checkbox" id="rs-stock" checked style="width:auto;"> İade edilen miktarları stoktan düş</label>
+    <div class="field"><label>Fatura notu (isteğe bağlı)</label><input id="rs-note" maxlength="250" placeholder="ör. Hatalı gelen ürün iadesi"></div>
+    <div class="actions-row" style="margin-top:12px;"><button class="btn btn-primary" id="rs-go">Nilvera taslağını hazırla</button><button class="btn btn-ghost" id="rs-cancel">Vazgeç</button></div>
+    </div><div id="adj-flow"></div>`, 860);
+  const cur = ()=>purchaseInvoices.find(x=>x.id===ov.querySelector('#rs-pi').value);
+  const draw = ()=>{
+    const pi = cur(), bk = piBooked(pi), rate = (pi.currency||'€')==='₺' ? 1 : (bk ? bk.rate : 0);
+    const prev = {}; adjustments.filter(a=>a.kind==='iade_supplier' && !a.cancelled && a.refSourceId===pi.id).forEach(a=>(a.srcLines||[]).forEach(l=>{ prev[l.ix] = (prev[l.ix]||0) + l.qty; }));
+    ov.querySelector('#rs-lines').innerHTML = !rate ? '<p class="hint" style="color:var(--danger);">Bu faturanın kuru eksik.</p>' : `<table class="items-table"><thead><tr><th>Kod</th><th>Açıklama</th><th class="num">Faturada</th><th class="num">İade miktarı</th><th class="num">Birim fiyat (TL)</th></tr></thead><tbody>
+      ${(pi.lines||[]).map((l,ix)=>{ const max = (parseFloat(l.qty)||0) - (prev[ix]||0); return `<tr><td class="mono" style="font-size:12px;">${escapeHtml(l.code||'')}</td><td style="font-size:12px;">${escapeHtml(l.desc||'')}</td><td class="num mono" style="font-size:12px;">${fmtQty(l.qty)}${prev[ix]?`<div style="font-size:10px;color:var(--gray-500);">${fmtQty(prev[ix])} iade edildi</div>`:''}</td>
+        <td class="num"><input data-rs-q="${ix}" type="number" min="0" max="${max}" step="any" value="0" style="width:80px;text-align:right;" ${max<=0?'disabled':''}></td><td class="num"><input data-rs-p="${ix}" type="number" step="0.01" value="${round2((parseFloat(l.unitCost)||0)*rate)}" style="width:110px;text-align:right;"></td></tr>`; }).join('')}
+    </tbody></table><p class="hint">KDV %${escapeHtml(String(pi.vatRate||20))} — alış faturasındaki oran.</p>`;
+  };
+  ov.querySelector('#rs-pi').onchange = draw; draw();
+  ov.querySelector('#rs-cancel').onclick = ()=>ov.remove();
+  ov.querySelector('#rs-go').onclick = ()=>{
+    const pi = cur(), vat = parseFloat(pi.vatRate); const v = isNaN(vat) ? 20 : vat;
+    const picked = (pi.lines||[]).map((l,ix)=>({ l, ix, qty:parseFloat((ov.querySelector(`[data-rs-q="${ix}"]`)||{}).value)||0, price:parseFloat((ov.querySelector(`[data-rs-p="${ix}"]`)||{}).value)||0 })).filter(x=>x.qty>0);
+    if(!picked.length){ alert('İade miktarı gir.'); return; }
+    if(picked.some(x=>x.price<=0)){ alert('Birim fiyatlar sıfırdan büyük olmalı.'); return; }
+    if(!v){ alert('%0 KDV\'li faturada iade bu ekrandan kesilemiyor.'); return; }
+    const note = ov.querySelector('#rs-note').value.trim(), withStock = ov.querySelector('#rs-stock').checked, date = ov.querySelector('#rs-date').value || todayStr();
+    const body = { kind:'iade', partyType:'supplier', partyId:pi.supplierId, issueDate:date, idempotencyKey:'iade:'+pi.id+':'+Date.now(),
+      ref:{ invoiceNo:pi.invoiceNo, date:pi.date, sourceId:pi.id }, lines:picked.map(x=>({ product_code:x.l.code||'', description:x.l.desc||'', quantity:x.qty, unit:'Adet', unit_price:x.price, tax_rate:v })),
+      notes:[pi.invoiceNo+' no.lu '+formatDate(pi.date)+' tarihli faturaya istinaden iade faturasıdır.'].concat(note?[note]:[]) };
+    adjNilveraFlow(ov, body, async (sent, draft)=>{
+      const a = adjRecord('iade_supplier', { partyType:'supplier', partyId:pi.supplierId, partyName:supplierName(pi.supplierId)||'', refSourceId:pi.id, refInvoiceNo:pi.invoiceNo, refDate:pi.date, srcLines:picked.map(x=>({ ix:x.ix, qty:x.qty })) }, sent, draft);
+      if(withStock){ picked.forEach(x=>{ if(!x.l.productId) return; stockMoves.push({ id:crypto.randomUUID(), productId:x.l.productId, code:x.l.code||'', date:a.date, qty:-x.qty, type:'cikis', unitCost:parseFloat(x.l.unitCost)||0, currency:pi.currency||'€', srcDoc:'İade '+(a.invoiceNo||''), note:'Tedarikçiye iade ('+pi.invoiceNo+')', adjustmentId:a.id, createdAt:new Date().toISOString() }); }); await saveStockMoves(); }
+      await saveAdjustments();
+    });
+  };
+}
+function openCustomerReturnModal(){
+  const ships = shipments.filter(s=>shipIsInvoiced(s) && s.invoiceNo).sort((a,b)=>(b.invoiceDate||'').localeCompare(a.invoiceDate||''));
+  if(!ships.length){ alert('Faturalanmış sevkiyat yok.'); return; }
+  const ov = openSimpleModal(`
+    <h2>Müşteri İadesi Kaydet</h2>
+    <p class="hint">Müşterinin sana kestiği iade faturasını kaydeder (Nilvera'ya bir şey gönderilmez). Gelen iade faturası e-Belgeler › Gelen'de de görünür.</p>
+    <div class="grid3"><div class="field" style="grid-column:span 3;"><label>İade edilen satış faturası</label><select id="rc-s">${ships.map(s=>`<option value="${s.id}">${escapeHtml(s.invoiceNo)} · ${escapeHtml(upperCompanyName(s.customer.name||''))} · ${formatDate(s.invoiceDate)}</option>`).join('')}</select></div></div>
+    <div class="grid3"><div class="field"><label>Müşterinin iade fatura no</label><input id="rc-no" maxlength="40"></div><div class="field"><label>İade fatura tarihi</label><input id="rc-date" type="date" value="${todayStr()}"></div><div class="field"><label>KDV %</label><input id="rc-vat" type="number"></div></div>
+    <div id="rc-lines"></div>
+    <label style="display:flex;gap:8px;align-items:center;font-size:12.5px;margin:10px 0;"><input type="checkbox" id="rc-stock" checked style="width:auto;"> İade gelen miktarları stoğa geri al</label>
+    <p class="hint" id="rc-sum"></p>
+    <div class="actions-row" style="margin-top:12px;"><button class="btn btn-primary" id="rc-save">Kaydet</button><button class="btn btn-ghost" id="rc-cancel">Vazgeç</button></div>`, 860);
+  const cur = ()=>shipments.find(x=>x.id===ov.querySelector('#rc-s').value);
+  const priceOf = (s, l, ix)=>{ const sl = (s.invoiceSnapshot&&s.invoiceSnapshot.lines||[]).find(x=>x.quoteItemId && x.quoteItemId===l.quoteItemId) || (s.invoiceSnapshot&&s.invoiceSnapshot.lines||[])[ix]; if(sl && Number.isFinite(Number(sl.unitPrice))) return Number(sl.unitPrice); const bk = shipBooked(s); return round2((parseFloat(l.unitPrice)||0)*((bk&&bk.rate)||0)); };
+  const sum = ()=>{ const s = cur(), v = parseFloat(ov.querySelector('#rc-vat').value)||0; let n = 0; (s.lines||[]).forEach((l,ix)=>{ n += (parseFloat((ov.querySelector(`[data-rc-q="${ix}"]`)||{}).value)||0) * (parseFloat((ov.querySelector(`[data-rc-p="${ix}"]`)||{}).value)||0); }); n = round2(n); const vt = round2(n*v/100); ov.querySelector('#rc-sum').textContent = 'Matrah '+fmtTL(n)+' + KDV '+fmtTL(vt)+' = '+fmtTL(round2(n+vt)); return { n, v, vt }; };
+  const draw = ()=>{
+    const s = cur(); ov.querySelector('#rc-vat').value = String(shipInvoiceVatRate(s));
+    ov.querySelector('#rc-lines').innerHTML = `<table class="items-table"><thead><tr><th>Kod</th><th>Açıklama</th><th class="num">Faturada</th><th class="num">İade miktarı</th><th class="num">Birim fiyat (TL)</th></tr></thead><tbody>
+      ${(s.lines||[]).map((l,ix)=>`<tr><td class="mono" style="font-size:12px;">${escapeHtml(l.code||'')}</td><td style="font-size:12px;">${escapeHtml(l.desc||'')}</td><td class="num mono" style="font-size:12px;">${fmtQty(l.qty)}</td><td class="num"><input data-rc-q="${ix}" type="number" min="0" max="${parseFloat(l.qty)||0}" step="any" value="0" style="width:80px;text-align:right;"></td><td class="num"><input data-rc-p="${ix}" type="number" step="0.01" value="${priceOf(s,l,ix)}" style="width:110px;text-align:right;"></td></tr>`).join('')}
+    </tbody></table>`;
+    ov.querySelectorAll('[data-rc-q],[data-rc-p]').forEach(i=>i.oninput = sum); sum();
+  };
+  ov.querySelector('#rc-s').onchange = draw; ov.querySelector('#rc-vat').oninput = sum; draw();
+  ov.querySelector('#rc-cancel').onclick = ()=>ov.remove();
+  ov.querySelector('#rc-save').onclick = async ()=>{
+    const s = cur(), { n, v, vt } = sum(), no = ov.querySelector('#rc-no').value.trim(), date = ov.querySelector('#rc-date').value || todayStr();
+    if(!no){ alert('Müşterinin iade fatura numarasını gir.'); return; }
+    if(!(n>0)){ alert('İade miktarı gir.'); return; }
+    const q = quotesIndex.find(x=>x.id===s.orderId);
+    const lines = (s.lines||[]).map((l,ix)=>({ l, ix, qty:parseFloat((ov.querySelector(`[data-rc-q="${ix}"]`)||{}).value)||0, price:parseFloat((ov.querySelector(`[data-rc-p="${ix}"]`)||{}).value)||0 })).filter(x=>x.qty>0);
+    const a = { id:crypto.randomUUID(), kind:'iade_customer', createdAt:new Date().toISOString(), date, invoiceNo:no, partyType:'customer', partyId:(q&&q.customerId)||s.customer?.customerId||'', partyName:s.customer?.name||'',
+      refSourceId:s.id, refInvoiceNo:s.invoiceNo, refDate:s.invoiceDate, netTL:n, vatTL:vt, totalTL:round2(n+vt), vatRate:v, lines:lines.map(x=>({ product_code:x.l.code||'', description:x.l.desc||'', quantity:x.qty, unit_price:x.price, tax_rate:v })), payments:[] };
+    adjustments.push(a);
+    if(ov.querySelector('#rc-stock').checked){
+      lines.forEach(x=>{ if(!x.l.productId) return; const st = fifoState(x.l.productId), last = stockMoves.filter(m=>m.productId===x.l.productId && Number(m.qty)>0).sort((p,r)=>(r.date||'').localeCompare(p.date||''))[0];
+        stockMoves.push({ id:crypto.randomUUID(), productId:x.l.productId, code:x.l.code||'', date, qty:x.qty, type:'giris', unitCost:last?Number(last.unitCost)||0:0, currency:last?last.currency||'€':'€', srcDoc:'Müşteri iadesi '+no, note:'Müşteri iadesi ('+s.invoiceNo+')', adjustmentId:a.id, createdAt:new Date().toISOString() }); });
+      await saveStockMoves();
+    }
+    await saveAdjustments(); ov.remove(); render();
+  };
+}
+
+async function reconcileAdjustmentDocs(){
+  // Kesimi belirsiz kalan ya da numarası sonradan gelen düzeltme faturalarını Matrix kaydına işler.
+  let changed = false;
+  eDocumentRows.filter(d=>d.direction==='outbound' && d.source_kind==='adjustment' && d.document_number && ['submitted','accepted','sending'].includes(d.status)).forEach(d=>{
+    const ex = adjustments.find(a=>a.eDocumentId===d.id);
+    if(ex){ if(!ex.invoiceNo){ ex.invoiceNo = d.document_number; changed = true; } return; }
+    const s = d.payload_snapshot||{}, adj = s.adjustment||{}, ref = adj.ref||{};
+    const kind = adj.kind==='iade' ? 'iade_supplier' : 'kur_farki';
+    const partyName = adj.partyType==='supplier' ? (supplierName(adj.partyId)||s.customer?.name||'') : ((customers.find(c=>String(c.id)===String(adj.partyId))||{}).name||s.customer?.name||'');
+    adjustments.push({ id:crypto.randomUUID(), kind, createdAt:new Date().toISOString(), date:s.issue_date||d.issue_date||todayStr(), invoiceNo:d.document_number, eDocumentId:d.id, netTL:Number(s.net_amount)||0, vatTL:Number(s.vat_amount)||0, totalTL:Number(s.gross_amount)||0, vatRate:s.vat_rate, lines:s.lines||[], payments:[],
+      partyType:adj.partyType, partyId:adj.partyId, partyName, refSourceId:ref.sourceId||'', refInvoiceNo:ref.invoiceNo||'', refDate:ref.date||'', reconciled:true });
+    changed = true;
+  });
+  if(changed) await saveAdjustments();
+}
 function buildJournal(from, to){
   const entries = [], stmt = [], fxMissing = new Map(), cogsUnknown = [];
   const inRange = d=>!!d && d >= from && d <= to;
@@ -4655,6 +5112,7 @@ function buildJournal(from, to){
     }
     (pi.payments||[]).forEach((p,i)=>{ if(!inRange(p.date)) return; if(!bk){ miss(cur, pi.date); return; } payEntry('purchase', pi, p, i, party, bk, cur, pi.date, pi.invoiceNo); });
   });
+  adjJournal(from, to, inRange, ln, entries, stmt, payEntry);
   entries.sort((a,b)=>a.date.localeCompare(b.date) || a.no.localeCompare(b.no));
   let debit = 0, credit = 0; entries.forEach(e=>e.lines.forEach(l=>{ debit += l.debit; credit += l.credit; }));
   return { entries, stmt, warnings:{ fx:[...fxMissing.values()].sort((a,b)=>a.date.localeCompare(b.date)), cogsUnknown }, totals:{ debit:round2(debit), credit:round2(credit) } };
@@ -4694,6 +5152,7 @@ function vatCsvRows(from, to){
   };
   shipments.filter(s=>shipIsInvoiced(s) && s.invoiceDate>=from && s.invoiceDate<=to).sort((a,b)=>a.invoiceDate.localeCompare(b.invoiceDate)).forEach(s=>{ const bk = shipBooked(s); if(bk) add(s.invoiceDate.slice(0,7), 'Hesaplanan', s.invoiceDate, s.invoiceNo||s.irsaliyeNo, upperCompanyName(s.customer.name||''), bk); });
   purchaseInvoices.filter(pi=>pi.date>=from && pi.date<=to).sort((a,b)=>a.date.localeCompare(b.date)).forEach(pi=>{ const bk = piBooked(pi); if(bk) add(pi.date.slice(0,7), 'İndirilecek', pi.date, pi.invoiceNo, supplierName(pi.supplierId), bk); });
+  adjVatRows(from, to).forEach(r=>add(r.period, r.type, r.date, r.no+' ('+r.label+')', r.party, r.bk));
   rows.push([]);
   rows.push(['Dönem','Hesaplanan KDV (TL)','İndirilecek KDV (TL)','Ödenecek / Devreden KDV (TL)']);
   Object.keys(sum).sort().forEach(p=>rows.push([p, csvNum(sum[p].calc), csvNum(sum[p].ded), csvNum(sum[p].calc - sum[p].ded)]));
@@ -4742,7 +5201,8 @@ function renderAccountingPage(){
     ${j.warnings.fx.length ? `<div class="ready-note" style="border-left-color:var(--danger);margin-bottom:10px;"><b>Kur eksik:</b> ${j.warnings.fx.slice(0,12).map(w=>w.cur+' · '+formatDate(w.date)).join(' | ')}${j.warnings.fx.length>12?' …':''}. Bu belgelerin fişleri üretilmedi; aşağıdaki "Kurlar" bölümünden ekle.</div>` : ''}
     ${j.warnings.cogsUnknown.length ? `<div class="ready-note" style="margin-bottom:10px;"><b>Maliyeti bilinmeyen sevkiyat:</b> ${j.warnings.cogsUnknown.slice(0,6).map(w=>escapeHtml((w.shipment||w.order)+(w.party?' ('+upperCompanyName(w.party)+')':''))).join(', ')} — SAS maliyeti ya da stok kaydı olmadığı için satış maliyeti fişi çıkmadı.</div>` : ''}
     <div class="actions-row" style="margin:6px 0 20px;flex-wrap:wrap;">
-      <button class="btn btn-primary" id="ac-x-journal">Yevmiye Fişleri (CSV)</button>
+      <button class="btn btn-primary" id="ac-x-pack">Müşavir Paketi (Excel)</button>
+      <button class="btn btn-ghost" id="ac-x-journal">Yevmiye Fişleri (CSV)</button>
       <button class="btn btn-ghost" id="ac-x-stmt">Cari Hesap Ekstreleri (CSV)</button>
       <button class="btn btn-ghost" id="ac-x-vat">KDV Dökümü (CSV)</button>
       <button class="btn btn-ghost" id="ac-x-stock">Stok Değer Listesi (CSV)</button>
@@ -4751,6 +5211,7 @@ function renderAccountingPage(){
       ${j.entries.slice(0,150).map(e=>e.lines.map((l,i)=>`<tr ${i===0?'style="border-top:2px solid var(--hairline-strong);"':''}><td class="mono" style="font-size:11.5px;">${i===0?formatDate(e.date):''}</td><td class="mono" style="font-size:11.5px;">${i===0?escapeHtml(e.no):''}</td>
         <td style="font-size:12px;"><span class="mono">${l.acc}</span> ${escapeHtml(l.name)}</td><td class="num mono">${l.debit?fmt(l.debit):''}</td><td class="num mono">${l.credit?fmt(l.credit):''}</td><td style="font-size:11.5px;color:var(--gray-500);">${i===0?escapeHtml(e.desc):''}</td></tr>`).join('')).join('')}
       </tbody></table>${j.entries.length>150?`<p class="hint">…ve ${j.entries.length-150} fiş daha (CSV'de hepsi var).</p>`:''}` : '<p class="hint">Seçili dönemde fiş üretecek belge yok.</p>'}
+    ${adjSectionHtml(from, to)}
 
     <div class="section-div"></div>
     <div class="subhead">Kurlar (TCMB)</div>
@@ -4787,6 +5248,8 @@ function attachAccountingHandlers(){
   $('ac-x-journal').onclick = ()=>{ const [f,t] = range(); downloadCsv(`yevmiye_${tag()}.csv`, journalCsvRows(buildJournal(f,t).entries)); };
   $('ac-x-stmt').onclick = ()=>{ const [f,t] = range(); downloadCsv(`cari-ekstre_${tag()}.csv`, statementCsvRows(buildJournal(f,t).stmt)); };
   $('ac-x-vat').onclick = ()=>{ const [f,t] = range(); downloadCsv(`kdv-dokumu_${tag()}.csv`, vatCsvRows(f,t)); };
+  $('ac-x-pack').onclick = ()=>{ const [f,t] = range(); downloadBlob(`godo-musavir-paketi_${tag()}.xlsx`, accountantPackage(f,t)); };
+  attachAdjHandlers();
   $('ac-x-stock').onclick = ()=>downloadCsv(`stok-deger_${todayStr()}.csv`, stockValueCsvRows());
   $('fx-add').onclick = async ()=>{
     const d = $('fx-date').value; if(!d){ alert('Tarih seç.'); return; }
@@ -4982,6 +5445,7 @@ async function loadEDocumentCenter(opts={}){
     else eDocumentStatus=statusResult.data||{};
     if(docsResult.error) throw new Error('E-belge kayıtları okunamadı. Oturum/MFA durumunu kontrol edip yeniden dene.');
     eDocumentRows=docsResult.data||[];
+    try{ await reconcileAdjustmentDocs(); }catch(e){}
     const ids=eDocumentRows.map(x=>x.id);
     if(ids.length){
       const eventResult=await sb.from('e_document_events').select('id,document_id,event_key,event_type,from_status,to_status,created_at').in('document_id',ids).order('created_at',{ascending:false}).limit(500);
@@ -5727,7 +6191,7 @@ function attachOpenOrdersShell(){
 }
 
 /* ---------------- AYARLAR · YEDEKLER (Supabase'te otomatik günlük yedek + bilgisayara kopya) ---------------- */
-let backupState = { loading:true, list:[], err:'', msg:'', ok:true, meta:null, busy:false };
+let backupState = { loading:true, list:[], err:'', msg:'', ok:true, meta:null, busy:false, offsite:null };
 const BACKUP_KIND = { daily:'Günlük (otomatik)', manual:'Elle', 'pre-restore':'Geri yükleme öncesi' };
 const BACKUP_REMIND_DAYS = 7;
 function fmtBytes(n){ n = Number(n)||0; return n < 1024 ? n+' B' : n < 1048576 ? Math.round(n/1024)+' kB' : (n/1048576).toFixed(1)+' MB'; }
@@ -5762,15 +6226,18 @@ function renderBackupBody(){
   const msg = s.msg ? `<div class="ready-note" style="margin-bottom:14px;${s.ok?'':'border-left-color:var(--danger);'}">${escapeHtml(s.msg)}</div>` : '';
   const remind = (dd===null || dd >= BACKUP_REMIND_DAYS);
   return `${msg}
-    <div class="kpi-grid" style="grid-template-columns:repeat(3,1fr);margin:6px 0 18px;">
+    <div class="kpi-grid" style="grid-template-columns:repeat(4,1fr);margin:6px 0 18px;">
       <div class="kpi-card"><div class="kpi-label">Son Yedek</div><div class="kpi-value" style="font-size:16px;">${last ? escapeHtml(fmtDateTimeTR(last.created_at)) : '—'}</div><div class="kpi-sub">${last ? escapeHtml(BACKUP_KIND[last.kind]||last.kind)+' · '+last.row_count+' kayıt' : 'henüz yok'}</div></div>
       <div class="kpi-card"><div class="kpi-label">Saklanan Yedek</div><div class="kpi-value">${s.list.length}</div><div class="kpi-sub">${fmtBytes(s.list.reduce((t,b)=>t+(Number(b.size_bytes)||0),0))} toplam</div></div>
       <div class="kpi-card"><div class="kpi-label">Bilgisayara Son İndirme</div><div class="kpi-value" style="font-size:16px;color:${remind?'var(--danger)':'var(--ink)'};">${dd===null ? 'hiç' : dd===0 ? 'bugün' : dd+' gün önce'}</div><div class="kpi-sub">${remind ? 'haftalık indirme önerilir' : 'güncel'}</div></div>
+      ${(()=>{ const o = s.offsite, ok = o && o.ok, age = o ? daysSince(o.created_at) : null, bad = !o || !ok || age>=2;
+        return `<div class="kpi-card"><div class="kpi-label">Gmail Dış Kopya</div><div class="kpi-value" style="font-size:16px;color:${bad?'var(--danger)':'var(--ink)'};">${!o ? 'henüz yok' : ok ? (age===0?'bugün':age+' gün önce') : 'başarısız'}</div><div class="kpi-sub" title="${escapeAttr(o&&o.error||'')}">${!o ? 'her gece 02:20' : ok ? fmtBytes(o.bytes)+' · her gece 02:20' : escapeHtml(String(o.error||'').slice(0,60))}</div></div>`; })()}
     </div>
     <div class="actions-row" style="margin-bottom:18px;flex-wrap:wrap;">
       <button class="btn btn-primary" id="bk-now" ${s.busy?'disabled':''}>Şimdi Yedek Al</button>
       ${last ? `<button class="btn btn-ghost" data-bk-dl="${last.id}" ${s.busy?'disabled':''}>Son Yedeği Bilgisayara İndir</button>` : ''}
-      <label class="btn btn-ghost" style="cursor:pointer;margin:0;">Dosyadan Geri Yükle<input type="file" id="bk-file" accept=".json,application/json" style="display:none;"></label>
+      <button class="btn btn-ghost" id="bk-mail" ${s.busy?'disabled':''}>Son Yedeği Gmail'e Gönder</button>
+      <label class="btn btn-ghost" style="cursor:pointer;margin:0;">Dosyadan Geri Yükle<input type="file" id="bk-file" accept=".json,.gz,application/json,application/gzip" style="display:none;"></label>
     </div>
     ${s.err ? `<p class="hint" style="color:var(--danger);">Yedek listesi alınamadı: ${escapeHtml(s.err)}</p>` : s.loading ? '<p class="hint">Yükleniyor…</p>' :
       s.list.length ? `<table class="items-table"><thead><tr><th>Tarih</th><th>Tür</th><th class="num">Kayıt</th><th class="num">Boyut</th><th></th></tr></thead><tbody>
@@ -5784,6 +6251,15 @@ function refreshBackupBody(){
   const el = document.getElementById('bkBody'); if(!el) return;
   el.innerHTML = renderBackupBody();
   const setMsg = (m, ok)=>{ backupState.msg = m; backupState.ok = ok; };
+  const mailBtn = document.getElementById('bk-mail');
+  if(mailBtn) mailBtn.onclick = async ()=>{
+    backupState.busy = true; refreshBackupBody();
+    try{ const { data, error } = await (await ensureFreshSession(), sb.functions).invoke('offsite-backup', { body:{} });
+      if(error || !data || !data.ok) throw new Error((data&&data.error) || (error&&error.message) || 'gönderilemedi');
+      setMsg('Son yedek Gmail kutuna gönderildi ('+fmtBytes(data.bytes)+').', true); }
+    catch(e){ setMsg('Gmail\'e gönderilemedi: '+e.message, false); }
+    backupState.busy = false; await loadBackups();
+  };
   const nowBtn = document.getElementById('bk-now');
   if(nowBtn) nowBtn.onclick = async ()=>{
     backupState.busy = true; refreshBackupBody();
@@ -5809,7 +6285,9 @@ function refreshBackupBody(){
   const file = document.getElementById('bk-file');
   if(file) file.onchange = e=>{
     const f = e.target.files && e.target.files[0]; if(!f) return;
-    const reader = new FileReader();
+    const reader = { readAsText: async (file)=>{ try{
+        reader.result = /\.gz$/i.test(file.name) ? await new Response(file.stream().pipeThrough(new DecompressionStream('gzip'))).text() : await file.text();
+      }catch(err){ reader.result = ''; } reader.onload(); } };
     reader.onload = async ()=>{
       let obj; try{ obj = JSON.parse(reader.result); }catch(err){ setMsg('Dosya okunamadı: geçerli bir yedek dosyası değil.', false); refreshBackupBody(); return; }
       if(!obj || obj.format!=='godo-matrix-backup' || !obj.data || typeof obj.data!=='object'){ setMsg('Bu dosya Yedekler sayfasından indirilmiş bir Godo Matrix yedeği değil. (Kenar çubuğundaki eski "Yedek Al" dosyaları o menüdeki "Geri Yükle" ile açılır.)', false); refreshBackupBody(); return; }
@@ -5826,12 +6304,19 @@ async function loadBackups(){
   backupState.loading = true;
   try{ const { data, error } = await sb.rpc('backup_list'); if(error) throw error; backupState.list = data || []; backupState.err = ''; }
   catch(e){ backupState.err = (e && e.message) || 'bilinmeyen hata'; }
+  try{ const { data } = await sb.from('offsite_backup_log').select('created_at,ok,bytes,error').order('id',{ascending:false}).limit(1); backupState.offsite = (data && data[0]) || null; }catch(e){}
   backupState.meta = await loadBackupMeta();
   backupState.loading = false; refreshBackupBody();
 }
 async function fillBackupReminder(){
   const el = document.getElementById('backupReminder'); if(!el) return;
   const meta = await loadBackupMeta(), dd = daysSince(meta.lastDownloadAt);
+  let off = null; try{ const { data } = await sb.from('offsite_backup_log').select('created_at,ok,error').order('id',{ascending:false}).limit(1); off = (data && data[0]) || null; }catch(e){}
+  if(off && (!off.ok || daysSince(off.created_at) >= 2)){
+    el.innerHTML = `<div class="ready-note" style="margin-bottom:22px;border-left-color:var(--danger);">Gece Gmail dış yedeği ${off.ok ? daysSince(off.created_at)+' gündür alınamadı' : 'başarısız: '+escapeHtml(String(off.error||'').slice(0,90))}. <span class="link-btn" id="backupReminderGo" style="margin-left:8px;cursor:pointer;">Yedekler →</span></div>`;
+    const go0 = document.getElementById('backupReminderGo'); if(go0) go0.onclick = ()=>{ activeTab = 'settingsBackups'; render(); };
+    return;
+  }
   if(dd!==null && dd < BACKUP_REMIND_DAYS){ el.innerHTML = ''; return; }
   el.innerHTML = `<div class="ready-note" style="margin-bottom:22px;">${dd===null ? 'Henüz bilgisayarına hiç yedek indirmedin.' : 'Bilgisayarına en son <b>'+dd+' gün önce</b> yedek indirdin.'} Otomatik yedekler Supabase'te duruyor; hesap sorunlarına karşı haftada bir kopya indir. <span class="link-btn" id="backupReminderGo" style="margin-left:8px;cursor:pointer;">Yedekler →</span></div>`;
   const go = document.getElementById('backupReminderGo'); if(go) go.onclick = ()=>{ activeTab = 'settingsBackups'; render(); };
@@ -6996,9 +7481,9 @@ async function ensureReportsData(){
 
 function renderReportsShell(){
   return `
-  <div class="panel" style="max-width:1040px;">
+  <div class="panel" style="max-width:1160px;">
     <h2>Raporlar</h2>
-    <p class="hint">Aylık satış hacmi ve ürün bazında kârlılık / iskonto özeti.</p>
+    <p class="hint">Faturalanan satışların gerçekleşen kârlılığı; altında teklif bazlı satış hacmi ve iskonto özeti.</p>
     <div id="reportsBody"><p class="hint">Hesaplanıyor...</p></div>
   </div>`;
 }
@@ -7020,10 +7505,102 @@ function buildBarChartSVG(monthlyArr, curr){
   return `<svg viewBox="0 0 ${w} ${h}" style="width:100%;max-width:680px;height:auto;">${bars}</svg>`;
 }
 
+/* ---- Gerçekleşen kârlılık (faturalanan sevkiyatlar, TL) ---- */
+let lastReportsData = null;
+let profGroup = 'order', profPeriod = 'year', profSort = 'profit';
+function shipLineCogs(s){
+  const codes = productCodeMap(), cur = s.currency||'€', out = [];
+  const used = new Map();
+  (s.lines||[]).forEach(l=>{
+    const p = (l.productId && products.find(x=>x.id===l.productId)) || codes.get(foldTR((l.code||'').trim())), q = parseFloat(l.qty)||0;
+    const outMoves = p ? stockMoves.filter(m=>m.shipmentId===s.id && m.productId===p.id) : [];
+    if(outMoves.length){
+      const costs = fifoMoveCosts(p.id); let tl = 0, unknown = false, missing = false;
+      const moveQty = outMoves.reduce((t,m)=>t+Math.abs(Number(m.qty)||0),0), lineQtyAll = (s.lines||[]).filter(x=>(x.productId||'')===(l.productId||'') && foldTR(x.code||'')===foldTR(l.code||'')).reduce((t,x)=>t+(parseFloat(x.qty)||0),0) || q;
+      outMoves.forEach(m=>{ const c = costs.get(m.id); if(!c){ unknown = true; return; } if(c.tl===null) missing = true; else tl += c.tl; });
+      const share = lineQtyAll ? q/lineQtyAll : 1;
+      out.push({ l, p, tl:round2(tl*share), unknown, missing, via:'stok' }); return;
+    }
+    const act = actualCostForQuoteItem(s.orderId, l.quoteItemId, cur);
+    if(act === null){ out.push({ l, p, tl:0, unknown:true, missing:false, via:'' }); return; }
+    const r = rateFor(cur, s.date, fxKind('purchase')); if(!r){ out.push({ l, p, tl:0, unknown:false, missing:true, via:'SAS' }); return; }
+    out.push({ l, p, tl:round2(act*q*r.rate), unknown:false, missing:false, via:'SAS' });
+  });
+  return out;
+}
+function shipLineRevenue(s, l, ix){
+  const snap = s.invoiceSnapshot, q = parseFloat(l.qty)||0;
+  if(snap && Array.isArray(snap.lines) && snap.lines.length){
+    const sl = snap.lines.find(x=>x.quoteItemId && x.quoteItemId===l.quoteItemId) || snap.lines[ix];
+    if(sl && Number.isFinite(Number(sl.unitPrice))) return round2(Number(sl.unitPrice)*q);
+  }
+  const bk = shipBooked(s); if(!bk) return null;
+  const net = shipNet(s) || 0, lineNet = q*(parseFloat(l.unitPrice)||0);
+  return net ? round2(bk.netTL * lineNet/net) : 0;
+}
+function profitRows(from, to){
+  const rows = [];
+  shipments.filter(s=>shipIsInvoiced(s) && s.invoiceDate>=from && s.invoiceDate<=to).forEach(s=>{
+    const q = quotesIndex.find(x=>x.id===s.orderId)||{}, cogs = shipLineCogs(s), bk = shipBooked(s);
+    const custName = upperCompanyName(s.customer?.name||q.customerName||'');
+    let revSum = 0; const lineRows = [];
+    (s.lines||[]).forEach((l,ix)=>{ const rev = shipLineRevenue(s,l,ix); const c = cogs[ix]||{}; if(rev!==null) revSum += rev;
+      lineRows.push({ s, q, l, rev:rev||0, cost:c.tl||0, known:!c.unknown && !c.missing, p:c.p, custName }); });
+    // satır toplamı faturadan sapıyorsa (yuvarlama/iskonto) farkı oransal dağıt
+    if(bk && revSum && Math.abs(revSum - bk.netTL) > 0.5){ const k = bk.netTL/revSum; lineRows.forEach(r=>r.rev = round2(r.rev*k)); }
+    // kur farkı geliri ve müşteri iadesi
+    adjustments.filter(a=>!a.cancelled && a.refSourceId===s.id && (a.kind==='kur_farki' || a.kind==='iade_customer')).forEach(a=>{
+      lineRows.push({ s, q, l:{ code:a.kind==='kur_farki'?'KUR FARKI':'İADE', desc:ADJ_LABEL[a.kind]+' '+(a.invoiceNo||'') }, rev:(a.kind==='kur_farki'?1:-1)*(Number(a.netTL)||0), cost:0, known:true, p:null, custName, adj:a.kind });
+    });
+    rows.push(...lineRows);
+  });
+  return rows;
+}
+function profitGroups(rows, by){
+  const key = r=>by==='order' ? (r.q.id||r.s.orderId||r.s.id) : by==='customer' ? (r.q.customerId||r.s.customer?.customerId||r.custName) : by==='brand' ? (r.p&&r.p.supplierId ? 'sup:'+r.p.supplierId : (r.adj?'adj':'?')) : by==='category' ? (r.p&&r.p.category ? 'cat:'+r.p.category : (r.adj?'adj':'?')) : (r.s.invoiceDate||'').slice(0,7);
+  const label = r=>by==='order' ? ((r.q.quoteNo||r.s.orderNo||'—')+' · '+r.custName) : by==='customer' ? r.custName : by==='brand' ? (r.p&&r.p.supplierId ? (supplierName(r.p.supplierId)||'Tedarikçi') : (r.adj?'Kur farkı / iade':'Ürün kartı yok')) : by==='category' ? (r.p&&r.p.category ? r.p.category : (r.adj?'Kur farkı / iade':'Kategorisiz')) : monthLabel((r.s.invoiceDate||'').slice(0,7));
+  const m = new Map();
+  rows.forEach(r=>{ const k = key(r); let g = m.get(k); if(!g){ g = { key:k, label:label(r), rev:0, cost:0, revKnown:0, unknownRev:0, n:new Set(), ship:new Set() }; m.set(k,g); }
+    g.rev += r.rev; g.ship.add(r.s.id); g.n.add(r.s.orderId||r.s.id);
+    if(r.known){ g.cost += r.cost; g.revKnown += r.rev; } else g.unknownRev += r.rev; });
+  return [...m.values()].map(g=>({ ...g, profit:round2(g.revKnown - g.cost), margin:g.revKnown > 0.005 ? (g.revKnown-g.cost)/g.revKnown*100 : null, orders:g.n.size, ships:g.ship.size }));
+}
+function renderProfitSection(){
+  const [from, to] = periodRange(profPeriod), rows = profitRows(from, to), groups = profitGroups(rows, profGroup);
+  const sorter = { profit:(a,b)=>b.profit-a.profit, rev:(a,b)=>b.rev-a.rev, margin:(a,b)=>(b.margin??-1e9)-(a.margin??-1e9), label:(a,b)=>String(a.label).localeCompare(String(b.label),'tr') };
+  groups.sort(profGroup==='month' ? (a,b)=>a.key.localeCompare(b.key) : sorter[profSort]);
+  const tot = groups.reduce((t,g)=>({ rev:t.rev+g.rev, revKnown:t.revKnown+g.revKnown, cost:t.cost+g.cost, unknown:t.unknown+g.unknownRev }), { rev:0, revKnown:0, cost:0, unknown:0 });
+  const gp = (k,l)=>`<span class="version-pill ${profGroup===k?'active':''}" data-prof-g="${k}">${l}</span>`;
+  const sp = (k,l)=>`<span data-prof-s="${k}" style="cursor:pointer;${profSort===k?'text-decoration:underline;':''}">${l}</span>`;
+  const mg = m=>m===null ? '—' : `<span style="color:${m<10?'var(--danger)':'var(--ink)'};">%${m.toFixed(1)}</span>`;
+  return `
+    <div class="subhead-row" style="margin-bottom:6px;"><div class="subhead" style="margin:0;">Gerçekleşen Kârlılık (faturalanan, TL)</div>
+      <select id="prof-period" style="padding:6px 10px;font-size:12px;">${[['month','Bu ay'],['lastmonth','Geçen ay'],['quarter','Bu çeyrek'],['year','Bu yıl']].map(([k,l])=>`<option value="${k}" ${profPeriod===k?'selected':''}>${l}</option>`).join('')}</select></div>
+    <p class="hint">Satış: kesilen faturanın TL matrahı (KDV hariç) + kur farkı faturaları − müşteri iadeleri. Maliyet: sevkiyatta stoktan çıkan miktarın FIFO maliyeti; stok hareketi yoksa SAS (alış siparişi) fiyatı × sevk tarihindeki TCMB kuru. Maliyeti bilinmeyen satırlar kâr ve marja girmez.</p>
+    <div class="kpi-grid" style="grid-template-columns:repeat(4,1fr);margin:12px 0 16px;">
+      <div class="kpi-card"><div class="kpi-label">Satış (matrah)</div><div class="kpi-value" style="font-size:18px;">${fmtTL(tot.rev)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Maliyet</div><div class="kpi-value" style="font-size:18px;">${fmtTL(tot.cost)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Brüt Kâr</div><div class="kpi-value" style="font-size:18px;">${fmtTL(tot.revKnown-tot.cost)}</div><div class="kpi-sub">marj ${tot.revKnown>0.005?'%'+((tot.revKnown-tot.cost)/tot.revKnown*100).toFixed(1):'—'}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Maliyeti Bilinmeyen</div><div class="kpi-value" style="font-size:18px;color:${tot.unknown>0.5?'var(--danger)':'var(--ink)'};">${fmtTL(tot.unknown)}</div><div class="kpi-sub">satış tutarı, kâra dahil değil</div></div>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">${gp('order','Sipariş')}${gp('customer','Müşteri')}${gp('brand','Marka / Tedarikçi')}${gp('category','Kategori')}${gp('month','Ay')}</div>
+    ${groups.length ? `<table class="items-table"><thead><tr><th>${sp('label',{order:'Sipariş',customer:'Müşteri',brand:'Marka / Tedarikçi',category:'Kategori',month:'Ay'}[profGroup])}</th><th class="num">Sipariş</th><th class="num">${sp('rev','Satış')}</th><th class="num">Maliyet</th><th class="num">${sp('profit','Brüt kâr')}</th><th class="num">${sp('margin','Marj')}</th><th class="num">Maliyetsiz satış</th></tr></thead><tbody>
+      ${groups.map(g=>`<tr><td style="font-size:12px;">${escapeHtml(g.label)}</td><td class="num mono" style="font-size:12px;">${g.orders}</td><td class="num mono" style="font-size:12px;">${fmtTL(g.rev)}</td><td class="num mono" style="font-size:12px;">${fmtTL(g.cost)}</td>
+        <td class="num mono" style="font-size:12px;font-weight:700;color:${g.profit<0?'var(--danger)':'var(--ink)'};">${fmtTL(g.profit)}</td><td class="num mono" style="font-size:12px;">${mg(g.margin)}</td><td class="num mono" style="font-size:12px;color:${g.unknownRev>0.5?'var(--danger)':'var(--gray-300)'};">${g.unknownRev>0.5?fmtTL(g.unknownRev):'—'}</td></tr>`).join('')}
+    </tbody></table>` : '<p class="hint">Seçili dönemde faturalanmış sevkiyat yok.</p>'}
+    <div class="section-div"></div>`;
+}
+function attachProfitHandlers(){
+  const rerender = ()=>{ const body = document.getElementById('reportsBody'); if(body && lastReportsData) { body.innerHTML = renderReportsBody(lastReportsData); attachReportsHandlers(); } else render(); };
+  const pp = document.getElementById('prof-period'); if(pp) pp.onchange = e=>{ profPeriod = e.target.value; rerender(); };
+  document.querySelectorAll('[data-prof-g]').forEach(el=>{ el.onclick = ()=>{ profGroup = el.dataset.profG; rerender(); }; });
+  document.querySelectorAll('[data-prof-s]').forEach(el=>{ el.onclick = ()=>{ profSort = el.dataset.profS; rerender(); }; });
+}
 function renderReportsBody(data){
+  lastReportsData = data;
   const curr = (quotesIndex[0]&&quotesIndex[0].currency) || '€';
   const monthlyTotal = data.monthlyArr.reduce((s,m)=>s+m[1],0);
-  return `
+  return `${renderProfitSection()}
     <div class="kpi-grid" style="grid-template-columns:repeat(2,1fr);margin-top:0;">
       <div class="kpi-card"><div class="kpi-label">Toplam Satış (Siparişe Dönüştü)</div><div class="kpi-value">${curr} ${fmt(monthlyTotal)}</div></div>
       <div class="kpi-card"><div class="kpi-label">Toplam Kâr</div><div class="kpi-value">${curr} ${fmt(data.totalProfitAll)}</div><div class="kpi-sub">Alış/satış iskonto farkından</div></div>
@@ -7093,7 +7670,7 @@ function buildFunnelHTML(counts, total){
   const rejected = counts['Reddedildi']||0;
   return rows + (rejected ? `<p class="hint" style="margin-top:6px;">Ayrıca ${rejected} teklif "Reddedildi" durumunda (%${(rejected/total*100).toFixed(0)}).</p>` : '');
 }
-function attachReportsHandlers(){ /* şimdilik statik; ileride sıralama/filtre eklenebilir */ }
+function attachReportsHandlers(){ attachProfitHandlers(); }
 
 /* ---------------- BULK ITEM IMPORT (quote editor) ---------------- */
 function openItemBulkImportModal(){
