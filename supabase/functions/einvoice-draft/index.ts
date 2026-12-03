@@ -49,13 +49,27 @@ function placed(p: Record<string, any>) { const a = fromAddress(p.address); retu
 
 // ---- Nilvera modeli ----
 const unit = (u: unknown) => ({ adet: "C62", ad: "C62", pcs: "C62", c62: "C62", saat: "HUR", gün: "DAY", gun: "DAY", metre: "MTR", m: "MTR", kg: "KGM", set: "SET", paket: "PK", kutu: "BX" } as Record<string, string>)[String(u || "").trim().toLocaleLowerCase("tr-TR")] || (String(u || "").length <= 3 && u ? String(u).toUpperCase() : "C62");
+const trDate = (d: unknown) => String(d || "").slice(0, 10).split("-").reverse().join(".");
+const trMoney = (n: number) => n.toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function invoiceNotes(s: any): string[] {
+  const fx = obj(s.currency_conversion), src = String(fx.source_currency || s.currency || "TRY").toUpperCase(), rate = Number(fx.rate || 0);
+  const bal = s.account_balance === null || s.account_balance === undefined ? null : Number(s.account_balance);
+  return [
+    s.source?.customer_order_no ? "Sipariş No: " + s.source.customer_order_no + (s.source?.order_no ? " · Godo sipariş: " + s.source.order_no : "") : (s.source?.order_no ? "Godo sipariş: " + s.source.order_no : ""),
+    s.ordered_by ? "Siparişi veren: " + String(s.ordered_by).slice(0, 80) : "",
+    src !== "TRY" && rate > 0 ? "Kur: 1 " + src + " = " + rate.toLocaleString("tr-TR", { minimumFractionDigits: 4, maximumFractionDigits: 4 }) + " TL (TCMB döviz satış" + (fx.rate_date ? ", " + trDate(fx.rate_date) : "") + ")" : "",
+    s.payment_due_date ? "Ödeme tarihi: " + trDate(s.payment_due_date) + (s.payment_term_days ? " (" + s.payment_term_days + " gün vade)" : "") : "",
+    bal !== null && Number.isFinite(bal) ? "Cari bakiyeniz (bu fatura dahil): " + trMoney(bal) + " TL" : "",
+    "Vadesinde yapılmayan ödemelere yasal gecikme faizi uygulanacaktır.",
+  ].filter(Boolean);
+}
 function payload(s: any, xslt = "") {
   const issue = new Date(String(s.issue_date) + "T12:00:00+03:00").toISOString(), archive = s.document_type === "e_archive_invoice";
   const party = (p: any) => ({ TaxNumber: String(p.taxNo || "").replace(/\D/g, ""), Name: String(p.legalName || p.name || ""), TaxOffice: String(p.taxOffice || ""), Address: String(p.address || ""), Country: "Türkiye", City: String(p.city || ""), District: String(p.district || ""), ...(p.phone ? { Phone: String(p.phone) } : {}), ...(p.email ? { Mail: String(p.email) } : {}) });
   const lines = (Array.isArray(s.lines) ? s.lines : []).map((l: any, i: number) => ({ Index: String(i + 1), SellerCode: null, Name: String(l.product_code || "").trim() || l.description, Description: l.description, Quantity: Number(l.quantity), UnitType: unit(l.unit), Price: Number(l.unit_price), AllowanceTotal: 0, KDVPercent: Number(l.tax_rate || 0), KDVTotal: Number((Number(l.quantity) * Number(l.unit_price) * Number(l.tax_rate || 0) / 100).toFixed(2)) }));
   const b = s.vat_buckets || {};
   const info: Record<string, unknown> = { UUID: crypto.randomUUID(), InvoiceType: String(s.invoice_type || "SATIS"), ...(Number(s.vat_rate) === 0 ? { TaxExemptionReasonInfo: { KDVExemptionReasonCode: String(s.vat_exemption_code || "") } } : {}), ...(archive ? {} : { InvoiceProfile: s.invoice_profile || "TEMELFATURA" }), InvoiceSerieOrNumber: String(s.invoice_serie), IssueDate: issue, CurrencyCode: "TRY", ExchangeRate: 1, ...(s.internal_dispatch_number ? { DespatchDocumentReference: [{ IssueDate: issue, Value: String(s.internal_dispatch_number) }] } : {}), ...((s.source?.customer_order_no || s.source?.order_no) ? { OrderReference: { IssueDate: s.source?.customer_order_date ? new Date(String(s.source.customer_order_date) + "T12:00:00+03:00").toISOString() : issue, Value: String(s.source.customer_order_no || s.source.order_no) } } : {}), LineExtensionAmount: Number(s.net_amount || 0), PayableAmount: Number(s.gross_amount || 0), KdvTotal: Number(s.vat_amount || 0), GeneralKDV1Total: Number(b["1"] || 0), GeneralKDV8Total: Number(b["8"] || 0), GeneralKDV10Total: Number(b["10"] || 0), GeneralKDV18Total: Number(b["18"] || 0), GeneralKDV20Total: Number(b["20"] || 0) };
-  const inv = { InvoiceInfo: info, CompanyInfo: party(s.issuer), CustomerInfo: party(s.customer), InvoiceLines: lines, Notes: [...(s.payment_due_date ? ["Ödeme vadesi: " + String(s.payment_due_date).split("-").reverse().join(".") + (s.payment_term_days ? " (" + s.payment_term_days + " gün)" : "")] : []), s.source?.customer_order_no ? "Sipariş No: " + s.source.customer_order_no + (s.source?.order_no ? " · Godo sipariş: " + s.source.order_no : "") : (s.source?.order_no ? "Matrix sipariş: " + s.source.order_no : "GODO Matrix sevkiyat"), "Vadesinde yapılmayan ödemelere yasal gecikme faizi uygulanacaktır.", "Ödemenin Yapılacağı Banka Hesapları:", "Halkbank TL: TR69 0001 2001 6380 0010 0000 00", "Garanti TL: TR91 0006 2000 4350 0006 2885 22"] };
+  const inv = { InvoiceInfo: info, CompanyInfo: party(s.issuer), CustomerInfo: party(s.customer), InvoiceLines: lines, Notes: invoiceNotes(s) };
   if (xslt) (inv.InvoiceInfo as Record<string, unknown>).TemplateBase64String = xslt;
   return archive ? { ArchiveInvoice: inv } : { EInvoice: inv, CustomerAlias: s.customer_alias };
 }
@@ -109,15 +123,26 @@ Deno.serve(async (req) => {
       if (doc.status !== "draft") return reply({ ok: false, error: "Bu kayıt taslak durumunda değil." }, origin, 409);
       if (remote) { try { return reply({ ok: true, html: await draftHtml(type, remote), snapshot: doc.payload_snapshot, provider_metadata: meta }, origin); } catch { /* yeniden aç */ } }
       const snap = obj(doc.payload_snapshot);
-      const [companyRow, customerRow, shipmentRow] = await Promise.all(["godo:company", "godo:customers", "godo:shipments"].map(k => admin.from("kv_store").select("value").eq("user_id", uid).eq("key", k).maybeSingle()));
+      const [companyRow, customerRow, shipmentRow, cashRow] = await Promise.all(["godo:company", "godo:customers", "godo:shipments", "godo:cash-moves"].map(k => admin.from("kv_store").select("value").eq("user_id", uid).eq("key", k).maybeSingle()));
       const company = obj(JSON.parse(companyRow.data?.value || "{}"));
-      const shipment = (JSON.parse(shipmentRow.data?.value || "[]") as any[]).find(s => String(s?.id) === String(doc.source_id)) || {};
+      const allShipments = JSON.parse(shipmentRow.data?.value || "[]") as any[];
+      const shipment = allShipments.find(s => String(s?.id) === String(doc.source_id)) || {};
       const cari = (JSON.parse(customerRow.data?.value || "[]") as any[]).find(c => String(c?.id || "") === String(shipment?.customer?.customerId || "")) || {};
       const issuer = placed({ ...obj(snap.issuer), city: company.city || obj(snap.issuer).city, district: company.district || obj(snap.issuer).district });
       const sc = obj(snap.customer);
       const customer = placed({ ...sc, taxNo: String(sc.taxNo || "").replace(/\D/g, "") || String(cari.taxNo || ""), taxOffice: sc.taxOffice || cari.taxOffice || "", legalName: sc.legalName || cari.name || sc.name, city: cari.city || sc.city, district: cari.district || sc.district });
-      let customerOrderNo = "", customerOrderDate = "";
-      try { const qr = await admin.from("kv_store").select("value").eq("user_id", uid).eq("key", "godo:quote:" + String(shipment?.orderId || "")).maybeSingle(); const qv = obj(JSON.parse(qr.data?.value || "{}")); customerOrderNo = String(qv.customerSasNo || "").trim().slice(0, 60); customerOrderDate = /^\d{4}-\d{2}-\d{2}$/.test(String(qv.customerSasDate || "")) ? String(qv.customerSasDate) : ""; } catch { /* yoksay */ }
+      // Cari bakiye (TL): bu müşterinin kesilmiş TL faturalarının açık kalanı − dağıtılmamış avans + bu fatura
+      let accountBalance: number | null = null;
+      try {
+        const cid = String(shipment?.customer?.customerId || ""), tax = String(customer.taxNo || "");
+        const mine = (x: any) => (cid && String(x?.customer?.customerId || "") === cid) || (!cid && tax && String(x?.customer?.taxNo || "").replace(/\D/g, "") === tax);
+        let open = 0;
+        for (const x of allShipments) { if (!mine(x) || String(x?.id) === String(doc.source_id) || !x?.invoiceSnapshot || x.invoiceSnapshot.currency !== "TRY") continue; const paid = (Array.isArray(x.payments) ? x.payments : []).reduce((a: number, p: any) => a + (Number(p?.tlAmount ?? p?.amount) || 0), 0); open += Math.max(0, (Number(x.invoiceSnapshot.totalAmount) || 0) - paid); }
+        const adv = (JSON.parse(cashRow.data?.value || "[]") as any[]).filter(m => m?.kind === "in" && cid && String(m?.partyKey || "") === cid && (m?.currency || "₺") === "₺").reduce((a, m) => a + (Number(m?.unallocated) || 0), 0);
+        accountBalance = Math.round((open - adv + (Number(snap.gross_amount) || 0)) * 100) / 100;
+      } catch { accountBalance = null; }
+      let customerOrderNo = "", customerOrderDate = "", orderedBy = "";
+      try { const qr = await admin.from("kv_store").select("value").eq("user_id", uid).eq("key", "godo:quote:" + String(shipment?.orderId || "")).maybeSingle(); const qv = obj(JSON.parse(qr.data?.value || "{}")); customerOrderNo = String(qv.customerSasNo || "").trim().slice(0, 60); customerOrderDate = /^\d{4}-\d{2}-\d{2}$/.test(String(qv.customerSasDate || "")) ? String(qv.customerSasDate) : ""; orderedBy = String(obj(qv.customer).contactName || "").trim(); } catch { /* yoksay */ }
       const miss: string[] = [];
       if (!issuer.city) miss.push("şirket ili"); if (!issuer.district) miss.push("şirket ilçesi");
       if (!customer.city) miss.push("alıcı ili"); if (!customer.district) miss.push("alıcı ilçesi");
@@ -133,10 +158,10 @@ Deno.serve(async (req) => {
         if (type === "e_archive_invoice" && aliases.length) return await fail("Alıcı e-Fatura mükellefi; e-Fatura seçin.");
         const given = String(snap.customer_alias || "").trim();
         if (given && aliases.length && !aliases.includes(given)) return await fail("Girilen alıcı etiketi Nilvera kayıtlarında yok: " + given);
-        const termDays = parseInt(String(shipment?.termDays ?? "")), issueDay = String(snap.issue_date || "").slice(0, 10);
+        const shipTerm = parseInt(String(shipment?.termDays ?? "")), termDays = Number.isInteger(shipTerm) ? shipTerm : parseInt(String(cari?.paymentTermDays ?? "")), issueDay = String(snap.issue_date || "").slice(0, 10);
         let dueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(shipment?.dueDateOverride || "")) ? String(shipment.dueDateOverride) : "";
         if (!dueDate && Number.isInteger(termDays) && termDays >= 0 && /^\d{4}-\d{2}-\d{2}$/.test(issueDay)) { const dd = new Date(issueDay + "T12:00:00Z"); dd.setUTCDate(dd.getUTCDate() + termDays); dueDate = dd.toISOString().slice(0, 10); }
-        const next = { ...snap, payment_due_date: dueDate || null, payment_term_days: Number.isInteger(termDays) && termDays > 0 && !shipment?.dueDateOverride ? termDays : null, source: { ...obj(snap.source), customer_order_no: customerOrderNo || null, customer_order_date: customerOrderDate || null }, issuer, customer, invoice_serie: serie, customer_alias: type === "e_invoice" ? (given || aliases[0]) : null };
+        const next = { ...snap, payment_due_date: dueDate || null, payment_term_days: Number.isInteger(termDays) && termDays > 0 && !shipment?.dueDateOverride ? termDays : null, source: { ...obj(snap.source), customer_order_no: customerOrderNo || null, customer_order_date: customerOrderDate || null }, ordered_by: orderedBy || String(shipment?.customer?.contactName || "") || null, account_balance: accountBalance, issuer, customer, invoice_serie: serie, customer_alias: type === "e_invoice" ? (given || aliases[0]) : null };
         let xslt = "";
         try { const t = await admin.from("kv_store").select("value").eq("user_id", uid).eq("key", type === "e_archive_invoice" ? "godo:nilvera-xslt:earchive" : "godo:nilvera-xslt:einvoice").maybeSingle(); const raw = String(t.data?.value || ""); if (raw.includes("xsl:stylesheet")) { const bytes = new TextEncoder().encode(raw); let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); xslt = btoa(bin); } } catch { xslt = ""; }
         const r = await nilvera(base(type) + "/Draft/Create", "POST", payload(next, xslt));
