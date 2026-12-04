@@ -2091,11 +2091,35 @@ function latestQuoteVersions(){
   for(const q of quotesIndex){ const k=q.rootId||q.id, cur=best.get(k); if(!cur || (q.version||1)>(cur.version||1)) best.set(k,q); }
   return [...best.values()];
 }
+/* ---- Ürün koduyla teklif/sipariş arama: teklif kalemleri + sevkiyat kalemleri ---- */
+let quoteItemIndex = { at:0, map:{}, loading:false };
+async function ensureQuoteItemIndex(){
+  if(quoteItemIndex.loading || (quoteItemIndex.at && Date.now()-quoteItemIndex.at < 60000)) return false;
+  quoteItemIndex.loading = true;
+  const map = {};
+  try{
+    for(const q of quotesIndex){ try{ const r = await stGet('godo:quote:'+q.id); if(!(r && r.value)) continue; const b = JSON.parse(r.value);
+      map[q.id] = (b.items||[]).filter(it=>it && (it.code||it.desc)).map(it=>({ code:String(it.code||''), desc:String(it.desc||''), qty:it.qty, f:foldTR((it.code||'')+' '+(it.code||'').replace(/[\s-]/g,'')+' '+(it.desc||'')) })); }catch(e){} }
+  }finally{ quoteItemIndex = { at:Date.now(), map, loading:false }; }
+  return true;
+}
+function quoteItemMatches(q, needle){
+  const n = foldTR(String(needle||'').trim()), n2 = n.replace(/[\s-]/g,''); if(!n) return [];
+  const hits = (quoteItemIndex.map[q.id]||[]).filter(it=>it.f.includes(n) || (n2.length>=4 && it.f.includes(n2)));
+  if(hits.length) return hits;
+  return shipments.filter(sh=>sh.orderId===q.id).flatMap(sh=>(sh.lines||[]).filter(l=>{ const f = foldTR((l.code||'')+' '+(l.code||'').replace(/[\s-]/g,'')+' '+(l.desc||'')); return f.includes(n) || (n2.length>=4 && f.includes(n2)); }).map(l=>({ code:l.code||'', desc:l.desc||'', qty:l.qty })));
+}
+function quoteItemHint(q, needle){
+  if(!needle || !needle.trim()) return '';
+  const h = quoteItemMatches(q, needle); if(!h.length) return '';
+  return `<div class="mono" style="font-size:10.5px;color:var(--ink);margin-top:3px;">${h.slice(0,3).map(it=>escapeHtml(it.code||it.desc.slice(0,40))+(it.qty?' ×'+fmtQty(it.qty):'')).join(' · ')}${h.length>3?' · +'+(h.length-3):''}</div>`;
+}
 function renderQuotesList(){
   let rows = latestQuoteVersions();
   if(listFilters.search){
     const s = foldTR(listFilters.search.trim());
-    rows = rows.filter(q => foldTR(q.customerName||'').includes(s) || foldTR(q.quoteNo||'').includes(s));
+    if(!quoteItemIndex.at) ensureQuoteItemIndex().then(ch=>{ if(ch && activeTab==='list') render(); });
+    rows = rows.filter(q => foldTR(q.customerName||'').includes(s) || foldTR(q.quoteNo||'').includes(s) || foldTR(q.customerSasNo||'').includes(s) || quoteItemMatches(q, listFilters.search).length);
   }
   if(listFilters.from) rows = rows.filter(q=>(q.date||'') >= listFilters.from);
   if(listFilters.to) rows = rows.filter(q=>(q.date||'') <= listFilters.to);
@@ -2124,7 +2148,7 @@ function renderQuotesList(){
     </div>
     <p class="hint">${shown.length} teklif · Toplam ${curr} ${fmt(totalSum)}${tab==='pipe'&&kanban?' · Kaybedilen teklifi “Kaybedildi” sekmesinin üstüne sürükle':''}</p>
     <div style="display:grid;grid-template-columns:2fr 1fr 1fr 1fr;gap:12px;margin-bottom:20px;">
-      <div class="field" style="margin:0;"><label>Ara</label><input id="lf-search" placeholder="Müşteri veya teklif no" value="${escapeAttr(listFilters.search)}"></div>
+      <div class="field" style="margin:0;"><label>Ara</label><input id="lf-search" placeholder="Müşteri, teklif no, SAS no veya ürün kodu" value="${escapeAttr(listFilters.search)}"></div>
       <div class="field" style="margin:0;"><label>Durum</label><select id="lf-status" ${tab!=='pipe'||kanban?'disabled':''}><option value="">Tümü</option>${STATUS_OPTIONS.filter(s=>s!=='Reddedildi').map(s=>`<option value="${s}" ${listFilters.status===s?'selected':''}>${quoteStatusLabel(s)}</option>`).join('')}</select></div>
       <div class="field" style="margin:0;"><label>Başlangıç</label><input type="date" id="lf-from" value="${listFilters.from}"></div>
       <div class="field" style="margin:0;"><label>Bitiş</label><input type="date" id="lf-to" value="${listFilters.to}"></div>
@@ -2132,7 +2156,7 @@ function renderQuotesList(){
     ${tab==='lost'
       ? (noReason?`<p class="hint" style="margin-top:-8px;">${noReason} teklifte kayıp sebebi girilmemiş — satırdan seçebilirsin.</p>`:'') + (shown.length ? shown.map(q=>`
       <div class="dash-quote-row" data-id="${q.id}">
-        <div><div class="dqr-cust">${escapeHtml(upperCompanyName(q.customerName||'İsimsiz Müşteri'))}</div><div class="dqr-meta">${escapeHtml(q.quoteNo||'')}${q.version>1?' · v'+q.version:''} · ${escapeHtml(q.date||'')}</div></div>
+        <div><div class="dqr-cust">${escapeHtml(upperCompanyName(q.customerName||'İsimsiz Müşteri'))}</div><div class="dqr-meta">${escapeHtml(q.quoteNo||'')}${q.version>1?' · v'+q.version:''} · ${escapeHtml(q.date||'')}</div>${quoteItemHint(q, listFilters.search)}</div>
         <div style="display:flex;align-items:center;gap:14px;">
           <select class="qb-reason ${q.lossReason?'':'missing'}" data-reason="${q.id}"><option value="">Sebep seç…</option>${LOSS_REASON_OPTIONS.map(s=>`<option ${q.lossReason===s?'selected':''}>${s}</option>`).join('')}</select>
           <button class="link-btn" data-reopen="${q.id}">Yeniden aç</button>
@@ -2141,7 +2165,7 @@ function renderQuotesList(){
       </div>`).join('') : '<p class="hint">Kaybedilen teklif yok.</p>')
       : kanban ? renderQuotesKanban(pipe) : (shown.length ? shown.map(q=>`
       <div class="dash-quote-row" data-id="${q.id}">
-        <div><div class="dqr-cust">${escapeHtml(upperCompanyName(q.customerName||'İsimsiz Müşteri'))}</div><div class="dqr-meta">${escapeHtml(q.quoteNo||'')}${q.version>1?' · v'+q.version:''} · ${escapeHtml(q.date||'')}</div></div>
+        <div><div class="dqr-cust">${escapeHtml(upperCompanyName(q.customerName||'İsimsiz Müşteri'))}</div><div class="dqr-meta">${escapeHtml(q.quoteNo||'')}${q.version>1?' · v'+q.version:''} · ${escapeHtml(q.date||'')}</div>${quoteItemHint(q, listFilters.search)}</div>
         <div style="text-align:right;"><div class="mono dqr-total">${q.currency||'€'} ${fmt(q.total)}</div><div class="dqr-status status-${(q.status||'').replace(/\s/g,'')}">${quoteStatusLabel(q.status)}</div></div>
       </div>`).join('') : '<p class="hint">Filtreyle eşleşen teklif yok.</p>')}
   </div>`;
@@ -2177,7 +2201,7 @@ function renderQuotesKanban(rows){
                 <div class="kc-cust">${escapeHtml(upperCompanyName(q.customerName||'İsimsiz Müşteri'))}</div>
                 <span class="kc-drag-handle" title="Sürükle">⠿</span>
               </div>
-              <div class="kc-meta">${escapeHtml(q.quoteNo||'')}${q.version>1?' · v'+q.version:''}</div>
+              <div class="kc-meta">${escapeHtml(q.quoteNo||'')}${q.version>1?' · v'+q.version:''}</div>${quoteItemHint(q, listFilters.search)}
               <div class="kc-total mono">${q.currency||'€'} ${fmt(q.total)}</div>${partialInv[q.id]?`<div class="mono" style="font-size:10.5px;margin-top:4px;color:var(--gray-500);">Faturalanan ${q.currency||'€'} ${fmt(partialInv[q.id].net)} · Kalan ${q.currency||'€'} ${fmt(Math.max(0,(q.total||0)-partialInv[q.id].net))}</div>`:''}${isOrderStatus(q.status)?orderProgressHtml(q):''}
             </div>`).join('')}
           ${partials.map(q=>`
@@ -3619,7 +3643,8 @@ function renderOrdersPage(){
   let rows = all.filter(x=>orderMatchesFilter(x.q,x.a,orderFilter));
   if(orderSearch){
     const s = foldTR(orderSearch.trim());
-    rows = rows.filter(x=>foldTR([x.q.customerName,x.q.quoteNo,x.q.customerSasNo].concat(x.a.ships.map(sh=>sh.invoiceNo+' '+sh.irsaliyeNo)).join(' ')).includes(s));
+    if(!quoteItemIndex.at) ensureQuoteItemIndex().then(ch=>{ if(ch && activeTab==='orders') render(); });
+    rows = rows.filter(x=>foldTR([x.q.customerName,x.q.quoteNo,x.q.customerSasNo].concat(x.a.ships.map(sh=>sh.invoiceNo+' '+sh.irsaliyeNo+' '+(sh.officialIrsaliyeNo||''))).join(' ')).includes(s) || quoteItemMatches(x.q, orderSearch).length);
   }
   const allShips = shipments.filter(s=>quotesIndex.some(q=>q.id===s.orderId));
   const outstanding = sumByCur(allShips.filter(s=>shipIsInvoiced(s)), s=>Math.max(0, shipTotal(s)-shipPaid(s)), shipInvoiceCurrency);
@@ -3637,7 +3662,7 @@ function renderOrdersPage(){
       <div class="kpi-card"><div class="kpi-label">Tahsilat Bekleyen</div><div class="kpi-value" style="font-size:17px;color:${Object.values(outstanding).some(v=>v>0.005)?'var(--danger)':'var(--ink)'};">${curText(outstanding)}</div></div>
     </div>
     <div style="display:flex;gap:10px;margin-bottom:18px;flex-wrap:wrap;align-items:center;">
-      <div class="field" style="max-width:300px;margin:0;"><input id="orderSearch" placeholder="Firma, teklif no, fatura/irsaliye no ara..." value="${escapeAttr(orderSearch)}"></div>
+      <div class="field" style="max-width:300px;margin:0;"><input id="orderSearch" placeholder="Firma, teklif/SAS no, fatura/irsaliye no, ürün kodu ara..." value="${escapeAttr(orderSearch)}"></div>
       ${FILTERS.map(([k,l])=>`<span class="version-pill ${orderFilter===k?'active':''}" data-order-filter="${k}">${l} (${counts[k]||0})</span>`).join('')}
     </div>
     ${rows.length ? rows.map(({q,a,st})=>{
