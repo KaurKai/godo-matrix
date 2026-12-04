@@ -926,6 +926,10 @@ const sb = (typeof window.supabase !== 'undefined')
   ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth:{ persistSession:true, autoRefreshToken:true, detectSessionInUrl:false, flowType:'pkce' }, global:{ fetch:(...a)=>authAwareFetch(...a) } })
   : null;
 if(sb) sb.auth.onAuthStateChange((ev, ses)=>{ if(ses && ses.access_token && ['TOKEN_REFRESHED','MFA_CHALLENGE_VERIFIED'].includes(ev)){ noteServerToken(ses.access_token); setTimeout(()=>{ try{ renderStorageBanner(); }catch(e){} }, 0); } });
+// Edge function 4xx/5xx döndüğünde gövdedeki {error} mesajını kaybetmemek için: hata gövdesini data olarak da ver.
+if(sb){ try{ const FP = Object.getPrototypeOf(sb.functions); if(FP && !FP.__godoWrapped){ const inv = FP.invoke; FP.invoke = async function(name, opts){ const r = await inv.call(this, name, opts);
+  if(r && r.error && !r.data && r.error.context && typeof r.error.context.clone==='function'){ try{ const j = await r.error.context.clone().json(); if(j && typeof j==='object'){ if(j.error) r.error.message = String(j.error); return { data:j, error:r.error }; } }catch(e){} }
+  return r; }; FP.__godoWrapped = true; } }catch(e){} }
 let currentUser = null;       // { id, email } — giriş yapan kullanıcı
 let pendingSync = [];         // ağ hatası sırasında biriken, gönderilemeyen yazımlar: {key, value|null(=delete)}
 let syncFailed = false;
@@ -5689,7 +5693,7 @@ function renderEDocumentsPage(){
   const connLabel=!st.providerKeyConfigured?'Nilvera · anahtar yok':ready?'Nilvera · '+(st.providerEnvironment==='live'?'Canlı':'Test'):'Nilvera · hazır değil';
   const card=(title,count,body,empty)=>`<section class="edoc-col"><header><span>${title}</span><b class="mono">${count}</b></header>${count?body:`<div class="edoc-col-empty">${empty}</div>`}</section>`;
   const awaitingHtml=awaiting.map(d=>{const dl=edocResponseDeadline(d),left=edocDaysLeft(dl);return `<div class="edoc-task ${left!==null&&left<=2?'urgent':''}">
-      <div class="edoc-task-top"><b>${escapeHtml(edocParty(d))}</b><span class="mono">${edocMoney(d.total_amount,d.currency)}</span></div>
+      <div class="edoc-task-top"><b>${escapeHtml(edocParty(d))}</b><span class="mono">${d.document_type==='e_despatch'?'e-İRSALİYE':edocMoney(d.total_amount,d.currency)}</span></div>
       <div class="edoc-task-meta mono">${escapeHtml(d.document_number||'')} · son yanıt ${escapeHtml(formatDate(dl))}${left!==null?` (${left<0?'süre geçti':left===0?'bugün':left+' gün'})`:''}</div>
       <div class="edoc-task-acts">${d.provider_document_id?`<button class="edoc-link" data-edoc-in-preview="${escapeAttr(d.id)}">Görüntüle</button>`:''}${d.status==='response_uncertain'?'<span class="edoc-muted">Sonuç belirsiz · listeyi yenile</span>':`<button class="edoc-link" data-edoc-response="${escapeAttr(d.id)}|accept">Kabul et</button><button class="edoc-link danger" data-edoc-response="${escapeAttr(d.id)}|reject">Reddet</button>`}</div></div>`;}).join('');
   const draftsHtml=drafts.map(d=>{const fx=d.payload_snapshot?.currency_conversion,dup=edocPortalInvoiceFor(d.payload_snapshot?.customer?.taxNo);return `<div class="edoc-task ${dup?'urgent':''}">
@@ -5721,7 +5725,7 @@ function renderEDocumentsPage(){
     <div class="edoc-rates"><span class="edoc-kicker">TCMB döviz satış · bugünkü faturalar</span>${['EUR','USD'].map(c=>rates[c]?`<span class="edoc-rate"><b>${c}</b><span class="mono">${edocRate(rates[c].rate)} ₺</span><em>${escapeHtml(formatDate(rates[c].date))}</em></span>`:`<span class="edoc-rate"><b>${c}</b><span class="edoc-muted">kur bekleniyor</span></span>`).join('')}</div>
     ${eDocumentError?`<div class="edoc-alert">${escapeHtml(eDocumentError)}</div>`:''}
     <div class="edoc-board">
-      ${card('Yanıt bekleyen gelen fatura',awaiting.length,awaitingHtml,'Bekleyen yanıt yok.')}
+      ${card('Yanıt bekleyen gelen belge',awaiting.length,awaitingHtml,'Bekleyen yanıt yok.')}
       ${card('e-İrsaliye bekleyen sevkiyat',toDespatch.length,despHtml,'İrsaliyesi kesilmemiş sevkiyat yok.')}
       ${card('Gönderime hazır taslak',drafts.length,draftsHtml,'Taslak yok.')}
       ${card('Faturalanacak sevkiyat',toInvoice.length,shipHtml,'Faturalanmamış sevkiyat yok.')}
@@ -6030,14 +6034,14 @@ async function edocRespondIncoming(id,response){
    if(reason===null)return;if(!reason.trim()){alert("Ret gerekçesi gerekli.");return;}
    if(!confirm(label+" belgesini REDDEDECEKSİN. Gerekçe: "+reason.trim()+"\n\nBu işlem yasal yanıt oluşturur. Devam edilsin mi?"))return;
    eDocumentActionBusy=true;render();
-   try{const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('edocument-gateway',{body:{action:'respond',documentId:id,response,reason:reason.trim(),confirmResponse:true}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Yanıt gönderilemedi.');await loadEDocumentCenter({force:true});alert("Ret yanıtı Nilvera’ya iletildi.");}
+   try{const {data,error}=await (await ensureFreshSession(), sb.functions).invoke(d.document_type==='e_despatch'?'edespatch':'edocument-gateway',{body:{action:'respond',documentId:id,response,reason:reason.trim(),confirmResponse:true}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Yanıt gönderilemedi.');await loadEDocumentCenter({force:true});alert("Ret yanıtı Nilvera’ya iletildi.");}
    catch(e){await loadEDocumentCenter({force:true});alert(e.message||'Yanıt gönderilemedi.');}
    finally{eDocumentActionBusy=false;if(activeTab==='edocuments')render();}
    return;
  }
  if(!confirm(label+" belgesini KABUL edeceksin. Bu işlem yasal yanıt oluşturur. Devam edilsin mi?"))return;
  eDocumentActionBusy=true;render();
- try{const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('edocument-gateway',{body:{action:'respond',documentId:id,response,confirmResponse:true}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Yanıt gönderilemedi.');await loadEDocumentCenter({force:true});alert("Kabul yanıtı Nilvera’ya iletildi.");}
+ try{const {data,error}=await (await ensureFreshSession(), sb.functions).invoke(d.document_type==='e_despatch'?'edespatch':'edocument-gateway',{body:{action:'respond',documentId:id,response,confirmResponse:true}});if(error||!data?.ok)throw new Error(data?.error||error?.message||'Yanıt gönderilemedi.');await loadEDocumentCenter({force:true});alert("Kabul yanıtı Nilvera’ya iletildi.");}
  catch(e){await loadEDocumentCenter({force:true});alert(e.message||'Yanıt gönderilemedi.');}
  finally{eDocumentActionBusy=false;if(activeTab==='edocuments')render();}
 }

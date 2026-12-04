@@ -120,6 +120,35 @@ Deno.serve(async (req) => {
     const uid = who.user.id, body = obj(await req.json().catch(() => ({}))), action = String(body.action || "");
     const kv = async (k: string, fallback: string) => { const r = await admin.from("kv_store").select("value").eq("user_id", uid).eq("key", k).maybeSingle(); return JSON.parse(r.data?.value || fallback); };
 
+    // ---------- respond: gelen e-İrsaliyeye kabul / ret yanıtı ----------
+    if (action === "respond") {
+      const id = String(body.documentId || "").trim(), response = String(body.response || ""), reason = String(body.reason || "").trim().slice(0, 300);
+      if (!/^[0-9a-f-]{36}$/i.test(id) || !["accept", "reject"].includes(response) || body.confirmResponse !== true) return reply({ ok: false, error: "Geçersiz yanıt isteği." }, origin, 400);
+      if (response === "reject" && reason.length < 3) return reply({ ok: false, error: "Ret için gerekçe yazın." }, origin, 400);
+      const { data: doc } = await admin.from("e_documents").select("id,status,direction,document_type,provider_document_id,provider_metadata").eq("user_id", uid).eq("id", id).maybeSingle();
+      if (!doc || doc.direction !== "inbound" || doc.document_type !== "e_despatch" || !doc.provider_document_id) return reply({ ok: false, error: "Gelen e-İrsaliye bulunamadı." }, origin, 404);
+      const ev = (k: string, t: string, st: string, extra: Record<string, unknown> = {}) => admin.from("e_document_events").upsert({ user_id: uid, document_id: id, event_key: k, event_type: t, to_status: st, event_data: { provider: "nilvera", ...extra } }, { onConflict: "document_id,event_key", ignoreDuplicates: true });
+      const { data: claim } = await admin.from("e_documents").update({ status: "responding", last_error: null }).eq("user_id", uid).eq("id", id).in("status", ["received", "awaiting_response"]).select("id").maybeSingle();
+      if (!claim) return reply({ ok: false, error: "Bu irsaliye yanıt beklemiyor ya da başka bir işlemde." }, origin, 409);
+      await ev("response-claim:" + Date.now(), "inbound_response_confirmed", "responding", { response });
+      try {
+        const rows = list(await nilvera("/edespatch/AnswerSeries?Page=1&PageSize=50")).filter((x: any) => x?.IsActive !== false);
+        const serie = String((rows.find((x: any) => x?.IsDefault) || rows[0])?.Name || "").trim().toUpperCase();
+        if (!/^[A-Z0-9]{3}$/.test(serie)) throw Object.assign(new Error("Nilvera'da e-İrsaliye yanıt serisi tanımlı değil."), { status: 400 });
+        const result = await nilvera("/edespatch/Purchase/SendAnswer", "POST", { DespatchUUID: String(doc.provider_document_id), Serie: serie, DeliveryDateTime: new Date().toISOString(), AcceptAll: response === "accept", RejectAll: response === "reject", ...(reason ? { Notes: [reason] } : {}) });
+        const meta = { ...obj(doc.provider_metadata), response, responseAt: new Date().toISOString(), responseSerie: serie, responseResult: String(typeof result === "string" ? result : JSON.stringify(result || "")).slice(0, 240) };
+        await admin.from("e_documents").update({ status: response === "accept" ? "responded" : "rejected", last_error: null, provider_metadata: meta }).eq("user_id", uid).eq("id", id);
+        await ev("response-sent:" + response, "inbound_response_sent", response === "accept" ? "responded" : "rejected", { response });
+        return reply({ ok: true }, origin);
+      } catch (e) {
+        const st = Number((e as any)?.status || 0), uncertain = !st || st >= 500 || st === 409;
+        const msg = uncertain ? "Yanıt sonucu belirsiz; tekrar göndermeden önce Nilvera’dan eşitleyin." : "Nilvera yanıtı kabul etmedi — " + errText(e);
+        await admin.from("e_documents").update({ status: uncertain ? "response_uncertain" : "awaiting_response", last_error: msg.slice(0, 500) }).eq("user_id", uid).eq("id", id).eq("status", "responding");
+        await ev(uncertain ? "response-uncertain:" + Date.now() : "response-failed:" + Date.now(), "inbound_response_result", uncertain ? "response_uncertain" : "awaiting_response");
+        return reply({ ok: false, uncertain, error: msg }, origin);
+      }
+    }
+
     // ---------- prepare: sevkiyattan taslak ----------
     if (action === "prepare") {
       const shipmentId = String(body.shipmentId || "").trim(), d = obj(body.dispatch);
