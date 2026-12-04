@@ -4743,7 +4743,6 @@ function receiptPairMove(m){
 function receiptDefaultText(m){
   const pair = receiptPairMove(m), nos = (m.allocations||[]).map(a=>a.docNo).filter(Boolean);
   const inv = nos.length ? nos.join(', ')+' numaralı fatura'+(nos.length>1?'larımıza':'mıza') : 'cari hesabınıza';
-  if(pair) return `Yukarıdaki bedel, ${formatDate(m.date)} tarihinde firmamız adına ${upperCompanyName(pair.partyName||'')}'ye ${String(m.method||'kredi kartı').toLocaleLowerCase('tr-TR')} ile ödenmiş olup ${inv} mahsup edilmiştir.`;
   return `Yukarıdaki bedel ${String(m.method||'').toLocaleLowerCase('tr-TR')||'ödeme'} ile tahsil edilmiş olup ${inv} mahsup edilmiştir.`;
 }
 function receiptHtml(m, r){
@@ -4781,8 +4780,8 @@ table.t{width:100%;border-collapse:collapse;margin-top:14px;font-size:10pt;} tab
   <div class="title"><h1>TAHSİLAT MAKBUZU</h1><table class="kv" style="margin-left:auto;"><tr><td>Makbuz No</td><td class="mono"><b>${e(r.no)}</b></td></tr><tr><td>Makbuz Tarihi</td><td class="mono">${formatDate(r.date)}</td></tr><tr><td>Ödeme Tarihi</td><td class="mono">${formatDate(m.date)}</td></tr></table></div>
 </div>
 <div class="box"><div class="lbl">Ödemeyi yapan</div><b>${e(upperCompanyName(cust.name||m.partyName||''))}</b><div style="font-size:9.5pt;color:#444;margin-top:3px;">${e(cust.address||'')}${cust.taxNo?'<br>'+(cust.taxOffice?'V.D.: '+e(cust.taxOffice)+' · ':'')+'VKN/TCKN: '+e(cust.taxNo):''}</div></div>
-<table class="t"><thead><tr><th>Ödeme şekli</th><th>Referans</th>${pair?'<th>Ödemenin yapıldığı firma</th>':''}<th style="text-align:right;">Tutar</th></tr></thead><tbody>
-<tr><td>${e(m.method||'—')}</td><td>${e((r.ref!==undefined?r.ref:m.reference)||'—')}</td>${pair?`<td>${e(upperCompanyName(pair.partyName||''))}</td>`:''}<td class="num mono">${money(m.amount)}</td></tr></tbody></table>
+<table class="t"><thead><tr><th>Ödeme şekli</th><th>Referans</th><th style="text-align:right;">Tutar</th></tr></thead><tbody>
+<tr><td>${e(m.method||'—')}</td><td>${e((r.ref!==undefined?r.ref:m.reference)||'—')}</td><td class="num mono">${money(m.amount)}</td></tr></tbody></table>
 ${allocs.length?`<table class="t"><thead><tr><th>Mahsup edilen fatura</th><th>Fatura tarihi</th><th style="text-align:right;">Mahsup tutarı</th></tr></thead><tbody>${allocs.map(a=>`<tr><td class="mono">${e(a.docNo)}</td><td class="mono">${docDate(a)}</td><td class="num mono">${money(a.payAmount!==undefined?a.payAmount:a.docAmount)}</td></tr>`).join('')}${m.unallocated>0.004?`<tr><td colspan="2">Cari hesaba avans olarak</td><td class="num mono">${money(m.unallocated)}</td></tr>`:''}</tbody></table>`:''}
 <div class="total"><span>Tahsil edilen toplam</span><b class="mono">${money(m.amount)}</b></div>
 <div class="words">${e(trMoneyWords(m.amount, m.currency))}</div>
@@ -4797,7 +4796,7 @@ function openReceiptModal(id){
   const pair = receiptPairMove(m);
   const ov = openSimpleModal(`
     <h2>Tahsilat Makbuzu — ${escapeHtml(upperCompanyName(m.partyName||''))}</h2>
-    <p class="hint">${formatDate(m.date)} · <b class="mono">${m.currency} ${fmt(m.amount)}</b> · ${escapeHtml(m.method||'')}${pair?' · Üçlü mahsup: ödeme '+escapeHtml(upperCompanyName(pair.partyName||''))+"'ye yapılmış":''}${m.receipt?' · <b>Daha önce '+escapeHtml(m.receipt.no)+' ile kesildi</b>':''}</p>
+    <p class="hint">${formatDate(m.date)} · <b class="mono">${m.currency} ${fmt(m.amount)}</b> · ${escapeHtml(m.method||'')}${pair?' · Üçlü mahsup ('+escapeHtml(upperCompanyName(pair.partyName||''))+') — tedarikçi adı makbuzda yazmaz':''}${m.receipt?' · <b>Daha önce '+escapeHtml(m.receipt.no)+' ile kesildi</b>':''}</p>
     <div class="grid3"><div class="field mono"><label>Makbuz no</label><input id="rc-no" value="${escapeAttr(r0.no)}"></div><div class="field"><label>Makbuz tarihi</label><input id="rc-date" type="date" value="${escapeAttr(r0.date)}"></div><div class="field"><label>Referans (makbuzda)</label><input id="rc-ref" value="${escapeAttr(r0.ref||'')}" placeholder="ör. slip / provizyon no"></div></div>
     <div class="field"><label>Açıklama (makbuzda görünür)</label><textarea id="rc-text" rows="4">${escapeHtml(r0.text||'')}</textarea></div>
     <p class="hint mono" style="font-size:11px;">${escapeHtml(trMoneyWords(m.amount, m.currency))}</p>
