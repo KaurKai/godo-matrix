@@ -4713,9 +4713,105 @@ function renderBankPage(){
       <td class="num mono" style="font-size:12.5px;font-weight:700;white-space:nowrap;">${m.kind==='out'?'−':''}${m.currency} ${fmt(m.amount)}${m.currency!=='₺'&&tl!==null?`<div style="font-size:10.5px;color:var(--gray-500);font-weight:400;">${fmtTL(tl)}</div>`:''}</td>
       <td style="font-size:11.5px;">${m.allocations.length?m.allocations.map(a=>escapeHtml(a.docNo||'')+' <span class="mono" style="color:var(--gray-500);">'+(a.payAmount!==undefined?m.currency+' '+fmt(a.payAmount):a.docCur+' '+fmt(a.docAmount))+'</span>').join('<br>'):'<span style="color:var(--gray-300);">—</span>'}</td>
       <td class="num mono" style="font-size:12px;">${m.unallocated>0.004?m.currency+' '+fmt(m.unallocated):'—'}</td>
-      <td style="white-space:nowrap;">${m.unallocated>0.004?`<span data-cm-settle="${m.id}" style="font-size:10.5px;font-weight:700;color:var(--ink);text-transform:uppercase;cursor:pointer;">Mahsup et</span> `:''}<span data-cm-del="${m.id}" style="font-size:10.5px;font-weight:700;color:var(--danger);text-transform:uppercase;cursor:pointer;margin-left:8px;">Sil</span></td></tr>`; }).join('')}
+      <td style="white-space:nowrap;">${m.kind==='in'?`<span data-cm-receipt="${m.id}" title="${m.receipt?escapeAttr('Kesildi: '+m.receipt.no):'Tahsilat makbuzu kes'}" style="font-size:10.5px;font-weight:700;color:var(--ink);text-transform:uppercase;cursor:pointer;margin-right:8px;">${m.receipt?'Makbuz ✓':'Makbuz'}</span>`:''}${m.unallocated>0.004?`<span data-cm-settle="${m.id}" style="font-size:10.5px;font-weight:700;color:var(--ink);text-transform:uppercase;cursor:pointer;">Mahsup et</span> `:''}<span data-cm-del="${m.id}" style="font-size:10.5px;font-weight:700;color:var(--danger);text-transform:uppercase;cursor:pointer;margin-left:8px;">Sil</span></td></tr>`; }).join('')}
     </tbody></table>` : `<p class="hint">${cashMoves.length?'Filtreyle eşleşen hareket yok.':'Henüz banka hareketi girilmedi. “+ Gelen para” ya da “+ Giden para” ile başla.'}</p>`}
   </div>`;
+}
+/* ---- Tahsilat makbuzu ---- */
+function trNumWords(n){
+  const b = ['','BİR','İKİ','ÜÇ','DÖRT','BEŞ','ALTI','YEDİ','SEKİZ','DOKUZ'], o = ['','ON','YİRMİ','OTUZ','KIRK','ELLİ','ALTMIŞ','YETMİŞ','SEKSEN','DOKSAN'];
+  const three = x=>{ const h = Math.floor(x/100), t = Math.floor(x%100/10), u = x%10; return (h ? (h>1?b[h]:'')+'YÜZ' : '') + o[t] + b[u]; };
+  if(n===0) return 'SIFIR';
+  const units = ['','BİN','MİLYON','MİLYAR','TRİLYON']; let out = '', i = 0;
+  while(n > 0){ const g = n % 1000; if(g){ out = (i===1 && g===1 ? '' : three(g)) + units[i] + out; } n = Math.floor(n/1000); i++; }
+  return out;
+}
+function trMoneyWords(amount, cur){
+  const v = Math.round(Math.abs(Number(amount)||0)*100), lira = Math.floor(v/100), kr = v%100;
+  const u = { '₺':['TL','KR'], '€':['EURO','SENT'], '$':['DOLAR','SENT'] }[cur||'₺'] || ['TL','KR'];
+  return 'YALNIZ '+trNumWords(lira)+' '+u[0]+(kr ? ' '+trNumWords(kr)+' '+u[1] : '');
+}
+function nextReceiptNo(date){
+  const y = String(date||todayStr()).slice(0,4), pre = 'TM'+y;
+  const max = cashMoves.map(m=>String(m.receiptNo||'')).filter(x=>x.startsWith(pre)).map(x=>parseInt(x.slice(pre.length))||0).reduce((a,b)=>Math.max(a,b),0);
+  return pre + String(max+1).padStart(6,'0');
+}
+function receiptPairMove(m){
+  // Aynı gün, aynı tutar ve para birimiyle çıkan hareket: müşteri adına tedarikçiye yapılan ödeme (üçlü mahsup)
+  return cashMoves.find(x=>x.id!==m.id && x.kind==='out' && x.date===m.date && x.currency===m.currency && Math.abs((Number(x.amount)||0)-(Number(m.amount)||0))<0.01) || null;
+}
+function receiptDefaultText(m){
+  const pair = receiptPairMove(m), nos = (m.allocations||[]).map(a=>a.docNo).filter(Boolean);
+  const inv = nos.length ? nos.join(', ')+' numaralı fatura'+(nos.length>1?'larımıza':'mıza') : 'cari hesabınıza';
+  if(pair) return `Yukarıdaki bedel, ${formatDate(m.date)} tarihinde firmamız adına ${upperCompanyName(pair.partyName||'')}'ye ${String(m.method||'kredi kartı').toLocaleLowerCase('tr-TR')} ile ödenmiş olup ${inv} mahsup edilmiştir.`;
+  return `Yukarıdaki bedel ${String(m.method||'').toLocaleLowerCase('tr-TR')||'ödeme'} ile tahsil edilmiş olup ${inv} mahsup edilmiştir.`;
+}
+function receiptHtml(m, r){
+  const c = company||{}, cust = customers.find(x=>String(x.id)===String(m.partyKey)) || {};
+  const pair = receiptPairMove(m);
+  const allocs = (m.allocations||[]).filter(a=>a.docNo);
+  const docDate = a=>{ const s = shipments.find(x=>x.id===a.docId); return s && s.invoiceDate ? formatDate(s.invoiceDate) : ''; };
+  const e = escapeHtml, money = n=>(m.currency||'₺')+' '+fmt(n);
+  return `<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"><title>Tahsilat Makbuzu ${e(r.no)}</title>
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<style>
+@page{size:A4;margin:16mm 16mm 14mm;}
+*{box-sizing:border-box;} body{font-family:Inter,Arial,sans-serif;color:#141414;font-size:11pt;margin:0;}
+.top{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #141414;padding-bottom:10px;}
+.logo{font-family:Orbitron,sans-serif;font-weight:800;font-size:30px;letter-spacing:2px;line-height:1;}
+.tag{font-family:Orbitron,sans-serif;font-size:7.5px;letter-spacing:1.6px;color:#555;margin-top:4px;}
+.co{font-size:9pt;line-height:1.45;margin-top:8px;color:#333;}
+.title{text-align:right;} .title h1{font-family:Orbitron,sans-serif;font-size:17px;letter-spacing:1.5px;margin:0 0 8px;}
+.kv{font-size:10pt;} .kv td{padding:1px 0 1px 12px;} .kv td:first-child{color:#666;padding-left:0;}
+.mono{font-family:'JetBrains Mono',monospace;}
+.box{border:1px solid #bbb;border-radius:3px;padding:10px 12px;margin-top:14px;}
+.lbl{font-size:8pt;text-transform:uppercase;letter-spacing:1px;color:#777;margin-bottom:4px;}
+table.t{width:100%;border-collapse:collapse;margin-top:14px;font-size:10pt;} table.t th{text-align:left;font-size:8pt;text-transform:uppercase;letter-spacing:.8px;color:#555;border-bottom:1.5px solid #141414;padding:6px 6px;} table.t td{border-bottom:1px solid #ddd;padding:7px 6px;} .num{text-align:right;white-space:nowrap;}
+.total{display:flex;justify-content:space-between;align-items:center;margin-top:12px;padding:10px 12px;background:#f2f2f0;border-radius:3px;}
+.total b{font-size:15pt;} .words{font-size:9.5pt;font-weight:600;margin-top:6px;}
+.sig{display:flex;gap:24px;margin-top:40px;} .sig div{flex:1;border-top:1px solid #999;padding-top:6px;font-size:9pt;color:#555;height:70px;}
+.foot{margin-top:26px;font-size:8pt;color:#888;}
+@media screen{body{max-width:800px;margin:24px auto;padding:0 20px;} .bar{position:sticky;top:0;background:#fff;padding:10px 0;text-align:right;} .bar button{font:600 12px Inter;padding:9px 16px;border:1px solid #141414;background:#141414;color:#fff;border-radius:3px;cursor:pointer;}}
+@media print{.bar{display:none;}}
+</style></head><body>
+<div class="bar"><button id="rc-print">Yazdır / PDF</button></div>
+<div class="top">
+  <div><div class="logo">GODO</div><div class="tag">${e(c.tagline||'GLOBAL OPTIMIZATION | DIGITAL OPERATION')}</div>
+    <div class="co"><b>${e(c.legalName||c.name||'')}</b><br>${e(c.address||'')}${c.district||c.city?'<br>'+e([c.district,c.city].filter(Boolean).join(' / ')):''}<br>${c.taxOffice?'V.D.: '+e(c.taxOffice)+' · ':''}${c.taxNo?'VKN: '+e(c.taxNo):''}${c.phone?'<br>Tel: '+e(c.phone):''}${c.email?' · '+e(c.email):''}</div></div>
+  <div class="title"><h1>TAHSİLAT MAKBUZU</h1><table class="kv" style="margin-left:auto;"><tr><td>Makbuz No</td><td class="mono"><b>${e(r.no)}</b></td></tr><tr><td>Makbuz Tarihi</td><td class="mono">${formatDate(r.date)}</td></tr><tr><td>Ödeme Tarihi</td><td class="mono">${formatDate(m.date)}</td></tr></table></div>
+</div>
+<div class="box"><div class="lbl">Ödemeyi yapan</div><b>${e(upperCompanyName(cust.name||m.partyName||''))}</b><div style="font-size:9.5pt;color:#444;margin-top:3px;">${e(cust.address||'')}${cust.taxNo?'<br>'+(cust.taxOffice?'V.D.: '+e(cust.taxOffice)+' · ':'')+'VKN/TCKN: '+e(cust.taxNo):''}</div></div>
+<table class="t"><thead><tr><th>Ödeme şekli</th><th>Referans</th>${pair?'<th>Ödemenin yapıldığı firma</th>':''}<th style="text-align:right;">Tutar</th></tr></thead><tbody>
+<tr><td>${e(m.method||'—')}</td><td>${e((r.ref!==undefined?r.ref:m.reference)||'—')}</td>${pair?`<td>${e(upperCompanyName(pair.partyName||''))}</td>`:''}<td class="num mono">${money(m.amount)}</td></tr></tbody></table>
+${allocs.length?`<table class="t"><thead><tr><th>Mahsup edilen fatura</th><th>Fatura tarihi</th><th style="text-align:right;">Mahsup tutarı</th></tr></thead><tbody>${allocs.map(a=>`<tr><td class="mono">${e(a.docNo)}</td><td class="mono">${docDate(a)}</td><td class="num mono">${money(a.payAmount!==undefined?a.payAmount:a.docAmount)}</td></tr>`).join('')}${m.unallocated>0.004?`<tr><td colspan="2">Cari hesaba avans olarak</td><td class="num mono">${money(m.unallocated)}</td></tr>`:''}</tbody></table>`:''}
+<div class="total"><span>Tahsil edilen toplam</span><b class="mono">${money(m.amount)}</b></div>
+<div class="words">${e(trMoneyWords(m.amount, m.currency))}</div>
+${r.text?`<div class="box"><div class="lbl">Açıklama</div>${e(r.text).replace(/\n/g,'<br>')}</div>`:''}
+<div class="sig"><div>Tahsil eden<br><b style="color:#141414;">${e(c.legalName||c.name||'')}</b><br>Kaşe / İmza</div><div>Ödeyen<br><b style="color:#141414;">${e(upperCompanyName(cust.name||m.partyName||''))}</b><br>Kaşe / İmza</div></div>
+<div class="foot">Bu makbuz yukarıda belirtilen tahsilatın belgesidir; fatura yerine geçmez.</div>
+</body></html>`;
+}
+function openReceiptModal(id){
+  const m = cashMoves.find(x=>x.id===id); if(!m || m.kind!=='in') return;
+  const r0 = m.receipt || { no:nextReceiptNo(m.date), date:m.date||todayStr(), text:receiptDefaultText(m), ref:'' };
+  const pair = receiptPairMove(m);
+  const ov = openSimpleModal(`
+    <h2>Tahsilat Makbuzu — ${escapeHtml(upperCompanyName(m.partyName||''))}</h2>
+    <p class="hint">${formatDate(m.date)} · <b class="mono">${m.currency} ${fmt(m.amount)}</b> · ${escapeHtml(m.method||'')}${pair?' · Üçlü mahsup: ödeme '+escapeHtml(upperCompanyName(pair.partyName||''))+"'ye yapılmış":''}${m.receipt?' · <b>Daha önce '+escapeHtml(m.receipt.no)+' ile kesildi</b>':''}</p>
+    <div class="grid3"><div class="field mono"><label>Makbuz no</label><input id="rc-no" value="${escapeAttr(r0.no)}"></div><div class="field"><label>Makbuz tarihi</label><input id="rc-date" type="date" value="${escapeAttr(r0.date)}"></div><div class="field"><label>Referans (makbuzda)</label><input id="rc-ref" value="${escapeAttr(r0.ref||'')}" placeholder="ör. slip / provizyon no"></div></div>
+    <div class="field"><label>Açıklama (makbuzda görünür)</label><textarea id="rc-text" rows="4">${escapeHtml(r0.text||'')}</textarea></div>
+    <p class="hint mono" style="font-size:11px;">${escapeHtml(trMoneyWords(m.amount, m.currency))}</p>
+    <div class="actions-row" style="margin-top:12px;"><button class="btn btn-primary" id="rc-go">Kaydet ve Yazdır / PDF</button><button class="btn btn-ghost" id="rc-cancel">Vazgeç</button></div>`, 720);
+  ov.querySelector('#rc-cancel').onclick = ()=>ov.remove();
+  ov.querySelector('#rc-go').onclick = async ()=>{
+    const r = { no:ov.querySelector('#rc-no').value.trim(), date:ov.querySelector('#rc-date').value||todayStr(), text:ov.querySelector('#rc-text').value.trim(), ref:ov.querySelector('#rc-ref').value.trim(), issuedAt:(m.receipt&&m.receipt.issuedAt)||new Date().toISOString() };
+    if(!r.no){ alert('Makbuz numarası gerekli.'); return; }
+    if(cashMoves.some(x=>x.id!==m.id && x.receipt && x.receipt.no===r.no)){ alert('Bu makbuz numarası başka bir harekette kullanılmış.'); return; }
+    const w = window.open('', '_blank'); if(!w){ alert('Açılır pencere engellendi; tarayıcıda bu site için açılır pencerelere izin ver.'); return; }
+    w.document.open(); w.document.write(receiptHtml(m, r)); w.document.close(); try{ const pb = w.document.getElementById('rc-print'); if(pb) pb.onclick = ()=>w.print(); }catch(e){}
+    m.receipt = r; m.receiptNo = r.no; await saveCashMoves(); ov.remove(); render();
+    setTimeout(()=>{ try{ w.focus(); w.print(); }catch(e){} }, 700);
+  };
 }
 function attachBankHandlers(){
   autoSyncFxRates();
@@ -4723,6 +4819,7 @@ function attachBankHandlers(){
   document.querySelectorAll('[data-bank-view]').forEach(el=>{ el.onclick = ()=>{ bankView = el.dataset.bankView; render(); }; });
   document.querySelectorAll('[data-cm-settle]').forEach(el=>{ el.onclick = ()=>settleCashAdvance(el.dataset.cmSettle); });
   document.querySelectorAll('[data-cm-del]').forEach(el=>{ el.onclick = ()=>deleteCashMove(el.dataset.cmDel); });
+  document.querySelectorAll('[data-cm-receipt]').forEach(el=>{ el.onclick = ()=>openReceiptModal(el.dataset.cmReceipt); });
   const s = document.getElementById('bankSearch');
   if(s) s.oninput = e=>{ bankSearch = e.target.value; render(); const el = document.getElementById('bankSearch'); if(el){ el.focus(); el.selectionStart = el.selectionEnd = el.value.length; } };
   const f = document.getElementById('bankFrom'); if(f) f.onchange = e=>{ bankFrom = e.target.value; render(); };
