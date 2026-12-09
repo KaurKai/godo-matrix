@@ -8299,6 +8299,104 @@ async function createGmailDraftForQuote(q,sourceItem){
   return data;
   }catch(e){ if(sourceItem){ sourceItem.status='quote-created'; sourceItem.error=e.message||String(e); await saveGmailIntake(); if(activeTab==='gmailInbox') render(); } throw e; }
 }
+/* ---- Proforma fatura (teklif → TL + KDV) ---- */
+const PROFORMA_BANKS = [
+  { bank:'Halkbank', cur:'TL', iban:'TR69 0001 2001 6380 0010 0000 00' },
+  { bank:'Garanti BBVA', cur:'TL', iban:'TR91 0006 2000 4350 0006 2885 22' },
+];
+function proformaNo(q){ const base = 'PF-'+String(q.quoteNo||'').replace(/^GODO-/,''); const n = (q.proformas||[]).length; return n ? base+'-'+(n+1) : base; }
+function proformaHtml(q, p){
+  const c = company||{}, cu = q.customer||{}, e = escapeHtml, cur = q.currency||'€';
+  const rows = (q.items||[]).filter(it=>(parseFloat(it.qty)||0)>0).map(it=>{ const up = round2(lineUnitPrice(it)*p.rate), qty = parseFloat(it.qty)||0; return { code:it.code||'', desc:it.desc||'', qty, up, tot:round2(up*qty), fx:lineUnitPrice(it) }; });
+  const sub = round2(rows.reduce((t,r)=>t+r.tot,0)), vat = round2(sub*p.vat/100), grand = round2(sub+vat);
+  const fxSub = rows.reduce((t,r)=>t+r.fx*r.qty,0);
+  const tl = n=>'₺ '+fmt(n);
+  return { sub, vat, grand, html:`<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"><title>Proforma ${e(p.no)}</title>
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<style>
+@page{size:A4;margin:14mm 14mm 12mm;}
+*{box-sizing:border-box;} body{font-family:Inter,Arial,sans-serif;color:#141414;font-size:10pt;margin:0;}
+.top{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #141414;padding-bottom:10px;}
+.logo{font-family:Orbitron,sans-serif;font-weight:800;font-size:30px;letter-spacing:2px;line-height:1;} .tag{font-family:Orbitron,sans-serif;font-size:7.5px;letter-spacing:1.6px;color:#555;margin-top:4px;}
+.co{font-size:8.5pt;line-height:1.45;margin-top:8px;color:#333;}
+.title{text-align:right;} .title h1{font-family:Orbitron,sans-serif;font-size:17px;letter-spacing:1.5px;margin:0 0 8px;}
+.kv td{padding:1px 0 1px 12px;font-size:9.5pt;} .kv td:first-child{color:#666;padding-left:0;}
+.mono{font-family:'JetBrains Mono',monospace;}
+.box{border:1px solid #bbb;border-radius:3px;padding:9px 12px;margin-top:12px;} .lbl{font-size:7.5pt;text-transform:uppercase;letter-spacing:1px;color:#777;margin-bottom:4px;}
+table.t{width:100%;border-collapse:collapse;margin-top:12px;font-size:9pt;} table.t th{text-align:left;font-size:7.5pt;text-transform:uppercase;letter-spacing:.7px;color:#555;border-bottom:1.5px solid #141414;padding:6px 5px;} table.t td{border-bottom:1px solid #e2e2e2;padding:6px 5px;vertical-align:top;} .r,table.t th.r{text-align:right;white-space:nowrap;}
+.code{font-family:'JetBrains Mono',monospace;font-weight:600;white-space:nowrap;} .desc{color:#444;font-size:8.5pt;}
+.tot{margin-left:auto;width:330px;margin-top:10px;font-size:10pt;} .tot td{padding:4px 6px;} .tot tr.g td{border-top:1.5px solid #141414;font-weight:700;font-size:12pt;}
+.words{font-size:9pt;font-weight:600;margin-top:6px;text-align:right;}
+.fx{font-size:8.5pt;color:#555;margin-top:8px;text-align:right;}
+.cols{display:flex;gap:14px;} .cols .box{flex:1;}
+.foot{margin-top:18px;font-size:8pt;color:#777;}
+@media screen{body{max-width:860px;margin:24px auto;padding:0 20px;} .bar{position:sticky;top:0;background:#fff;padding:10px 0;text-align:right;} .bar button{font:600 12px Inter;padding:9px 16px;border:1px solid #141414;background:#141414;color:#fff;border-radius:3px;cursor:pointer;}}
+@media print{.bar{display:none;}}
+</style></head><body>
+<div class="bar"><button id="pf-print">Yazdır / PDF</button></div>
+<div class="top">
+  <div><div class="logo">GODO</div><div class="tag">${e(c.tagline||'GLOBAL OPTIMIZATION | DIGITAL OPERATION')}</div>
+  <div class="co"><b>${e(c.legalName||c.name||'')}</b><br>${e(c.address||'')}${c.district||c.city?'<br>'+e([c.district,c.city].filter(Boolean).join(' / ')):''}<br>${c.taxOffice?'V.D.: '+e(c.taxOffice)+' · ':''}${c.taxNo?'VKN: '+e(c.taxNo):''}${c.phone?'<br>Tel: '+e(c.phone):''}${c.email?' · '+e(c.email):''}</div></div>
+  <div class="title"><h1>PROFORMA FATURA</h1><table class="kv" style="margin-left:auto;">
+    <tr><td>Proforma No</td><td class="mono"><b>${e(p.no)}</b></td></tr><tr><td>Tarih</td><td class="mono">${formatDate(p.date)}</td></tr>
+    ${p.validUntil?`<tr><td>Geçerlilik</td><td class="mono">${formatDate(p.validUntil)}</td></tr>`:''}<tr><td>Teklif No</td><td class="mono">${e(q.quoteNo||'')}</td></tr>${q.customerSasNo?`<tr><td>Sipariş No</td><td class="mono">${e(q.customerSasNo)}</td></tr>`:''}</table></div>
+</div>
+<div class="box"><div class="lbl">Sayın</div><b>${e(upperCompanyName(cu.name||''))}</b><div style="font-size:9pt;color:#444;margin-top:3px;">${e(cu.address||'')}${cu.taxNo?'<br>'+(cu.taxOffice?'V.D.: '+e(cu.taxOffice)+' · ':'')+'VKN/TCKN: '+e(cu.taxNo):''}${cu.contactName?'<br>İlgili: '+e(cu.contactName):''}</div></div>
+<table class="t"><thead><tr><th style="width:28px;">#</th><th>Ürün kodu / Açıklama</th><th class="r">Miktar</th><th class="r">Birim fiyat</th><th class="r">Tutar</th></tr></thead><tbody>
+${rows.map((r,i)=>`<tr><td class="mono">${i+1}</td><td><div class="code">${e(r.code)}</div><div class="desc">${e(r.desc)}</div></td><td class="r mono">${fmtQty(r.qty)}</td><td class="r mono">${tl(r.up)}</td><td class="r mono">${tl(r.tot)}</td></tr>`).join('')}
+</tbody></table>
+<table class="tot"><tr><td>Ara toplam</td><td class="r mono">${tl(sub)}</td></tr><tr><td>KDV %${p.vat}</td><td class="r mono">${tl(vat)}</td></tr><tr class="g"><td>Genel toplam</td><td class="r mono">${tl(grand)}</td></tr></table>
+<div class="words">${e(trMoneyWords(grand,'₺'))}</div>
+${cur!=='₺'?`<div class="fx">Döviz karşılığı (KDV hariç): ${cur} ${fmt(fxSub)} · Kur: 1 ${currencyCode(cur)} = ${p.rate.toLocaleString('tr-TR',{minimumFractionDigits:4,maximumFractionDigits:4})} TL (TCMB döviz satış${p.rateDate?', '+formatDate(p.rateDate):''})</div>`:''}
+<div class="cols">
+  ${p.payment||p.delivery?`<div class="box"><div class="lbl">Ödeme ve teslimat</div>${p.payment?'<div><b>Ödeme:</b> '+e(p.payment).replace(/\n/g,'<br>')+'</div>':''}${p.delivery?'<div style="margin-top:4px;"><b>Teslimat:</b> '+e(p.delivery).replace(/\n/g,'<br>')+'</div>':''}</div>`:''}
+  <div class="box"><div class="lbl">Banka hesap numaraları</div><table style="width:100%;font-size:8.5pt;border-collapse:collapse;">${PROFORMA_BANKS.map(b=>`<tr><td style="padding:2px 0;"><b>${e(b.bank)}</b> (${e(b.cur)})</td><td class="mono" style="text-align:right;">${e(b.iban)}</td></tr>`).join('')}</table><div style="font-size:8pt;color:#666;margin-top:4px;">Hesap sahibi: ${e(c.legalName||c.name||'')}</div></div>
+</div>
+${p.note?`<div class="box"><div class="lbl">Not</div>${e(p.note).replace(/\n/g,'<br>')}</div>`:''}
+<div class="foot">Bu belge proforma faturadır; resmi fatura yerine geçmez. ${cur!=='₺'?'TL tutarlar belirtilen kur ile hesaplanmıştır; fatura, fatura tarihinden bir önceki günün TCMB döviz satış kuru ile düzenlenir.':''}</div>
+</body></html>` };
+}
+function openProformaModal(){
+  if(!quote || !(quote.items||[]).length){ alert('Teklifte kalem yok.'); return; }
+  const cur = quote.currency||'€', today = todayStr();
+  const r = cur==='₺' ? { rate:1, date:today } : (edocInvoiceRate(cur, today) || rateFor(cur, today, fxKind('sale')));
+  const vd = parseInt(quote.validityDays)||7;
+  const ov = openSimpleModal(`
+    <h2>Proforma Fatura — ${escapeHtml(upperCompanyName(quote.customer?.name||''))}</h2>
+    <p class="hint">Teklif kalemleri ${cur==='₺'?'TL olarak':'girilen kurla TL\'ye çevrilir'} ve KDV eklenir. Proforma resmi fatura değildir; GİB'e gitmez.</p>
+    <div class="grid3">
+      <div class="field mono"><label>Proforma no</label><input id="pf-no" value="${escapeAttr(proformaNo(quote))}"></div>
+      <div class="field"><label>Tarih</label><input id="pf-date" type="date" value="${today}"></div>
+      <div class="field"><label>Geçerlilik</label><input id="pf-valid" type="date" value="${addDaysStr(today, vd)}"></div>
+    </div>
+    <div class="grid3">
+      <div class="field mono"><label>Kur (1 ${escapeHtml(currencyCode(cur))} = TL)</label><input id="pf-rate" type="number" step="0.0001" value="${r?r.rate:''}" ${cur==='₺'?'disabled':''}></div>
+      <div class="field mono"><label>KDV %</label><input id="pf-vat" type="number" value="${parseFloat(quote.vatRate)||20}"></div>
+      <div class="field"><label>Kur tarihi</label><input id="pf-rdate" type="date" value="${r?r.date:''}" ${cur==='₺'?'disabled':''}></div>
+    </div>
+    ${cur!=='₺'&&!r?'<p class="hint" style="color:var(--danger);">TCMB kuru bulunamadı; kuru elle gir.</p>':cur!=='₺'?`<p class="hint">TCMB döviz satış, ${formatDate(r.date)} (fatura kuralıyla aynı: bir önceki iş günü).</p>`:''}
+    <div class="field"><label>Ödeme</label><textarea id="pf-pay" rows="2">${escapeHtml((quote.terms&&quote.terms.payment)||'')}</textarea></div>
+    <div class="field"><label>Teslimat</label><textarea id="pf-del" rows="2">${escapeHtml((quote.terms&&quote.terms.delivery)||'')}</textarea></div>
+    <div class="field"><label>Not (isteğe bağlı)</label><textarea id="pf-note" rows="2"></textarea></div>
+    <p class="hint mono" id="pf-sum"></p>
+    <div class="actions-row" style="margin-top:12px;"><button class="btn btn-primary" id="pf-go">Proformayı Oluştur / Yazdır</button><button class="btn btn-ghost" id="pf-cancel">Vazgeç</button></div>`, 760);
+  const read = ()=>({ no:ov.querySelector('#pf-no').value.trim(), date:ov.querySelector('#pf-date').value||today, validUntil:ov.querySelector('#pf-valid').value,
+    rate:cur==='₺'?1:parseFloat(ov.querySelector('#pf-rate').value), rateDate:cur==='₺'?'':ov.querySelector('#pf-rdate').value, vat:parseFloat(ov.querySelector('#pf-vat').value)||0,
+    payment:ov.querySelector('#pf-pay').value.trim(), delivery:ov.querySelector('#pf-del').value.trim(), note:ov.querySelector('#pf-note').value.trim() });
+  const sum = ()=>{ const p = read(); if(!(p.rate>0)){ ov.querySelector('#pf-sum').textContent = 'Kur gir.'; return; } const x = proformaHtml(quote, p); ov.querySelector('#pf-sum').textContent = 'Ara toplam ₺ '+fmt(x.sub)+' + KDV ₺ '+fmt(x.vat)+' = ₺ '+fmt(x.grand); };
+  ov.querySelectorAll('input,textarea').forEach(i=>i.oninput = sum); sum();
+  ov.querySelector('#pf-cancel').onclick = ()=>ov.remove();
+  ov.querySelector('#pf-go').onclick = ()=>{
+    const p = read(); if(!p.no){ alert('Proforma no gerekli.'); return; } if(!(p.rate>0)){ alert('Kur gir.'); return; }
+    const x = proformaHtml(quote, p);
+    const w = window.open('', '_blank'); if(!w){ alert('Açılır pencere engellendi; bu site için açılır pencerelere izin ver.'); return; }
+    w.document.open(); w.document.write(x.html); w.document.close();
+    try{ const pb = w.document.getElementById('pf-print'); if(pb) pb.onclick = ()=>w.print(); }catch(e){}
+    quote.proformas = (quote.proformas||[]).filter(f=>f.no!==p.no).concat([{ no:p.no, date:p.date, rate:p.rate, rateDate:p.rateDate, vat:p.vat, sub:x.sub, vatTL:x.vat, total:x.grand, createdAt:new Date().toISOString() }]);
+    persistQuote(); ov.remove();
+    setTimeout(()=>{ try{ w.focus(); w.print(); }catch(e){} }, 800);
+  };
+}
 function renderPreview(){
   const tokens = buildDocTokens();
   const eff = effectiveTemplate();
@@ -8324,6 +8422,7 @@ function renderPreview(){
       <button class="btn btn-ghost" id="btnBackEdit">Düzenlemeye Dön</button>
       <button class="btn btn-ghost" id="btnMailDraft">Gmail Taslağı (PDF ekli)</button>
       <button class="btn btn-ghost" id="btnArchivePdf">PDF'yi Arşivle / İndir</button>
+      <button class="btn btn-ghost" id="btnProforma">Proforma Hazırla</button>
       <button class="btn btn-primary" id="btnPrint">Yazdır / PDF Kaydet</button>
     </div>
     <div class="screen-only-note" style="max-width:900px;margin:-8px auto 14px;text-align:right;">
@@ -9079,6 +9178,7 @@ if(activeTab==='edocuments'){ attachEDocumentHandlers(); }
     document.getElementById('f-template').onchange = e=>{ quote.template=e.target.value; scheduleSave(); render(); };
     document.getElementById('f-lang-prev').onchange = e=>{ const kept = setQuoteLang(e.target.value); scheduleSave(); render(); notifyKeptTerms(kept); };
     document.getElementById('btnBackEdit').onclick = ()=>{ activeTab='items'; render(); };
+    { const pfb = document.getElementById('btnProforma'); if(pfb) pfb.onclick = ()=>openProformaModal(); }
     document.getElementById('btnPrint').onclick = ()=>{
       const issues = validateQuoteForSend();
       if(issues.length){
