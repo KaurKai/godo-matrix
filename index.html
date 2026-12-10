@@ -1990,7 +1990,7 @@ function formatGmailIntakeDate(value){
   const d=new Date(value); return Number.isNaN(d.getTime())?'':new Intl.DateTimeFormat('tr-TR',{dateStyle:'medium',timeStyle:'short'}).format(d);
 }
 const INTAKE_CAT={customer_rfq:'Teklif talebi',followup:'Teklif devamı',order:'Sipariş',supplier_offer:'Tedarikçi teklifi',invoice_payment:'Fatura / ödeme',notification:'Bildirim',marketing:'Reklam / bülten',other:'Diğer'};
-const intakeRejected = m => !!(m.ai && m.ai.is_request===false);
+const intakeRejected = m => m.status==='ignored'||m.ai?.is_request===false;
 function intakeNewCount(){ return gmailIntake.filter(x=>x.status==='new'&&!intakeRejected(x)).length; }
 const normCode = s => String(s||'').toLocaleUpperCase('tr-TR').replace(/[\s\-_.\/]/g,'');
 function intakeAiLines(item){
@@ -2000,7 +2000,7 @@ function intakeAiLines(item){
     return p?{ product:p, qty, matched:true, src:x }:{ product:null, qty, matched:false, src:x }; });
 }
 function intakeAiBlock(m){
-  const ai=m.ai; if(!ai) return m.aiError?`<div class="dqr-meta" style="margin-top:8px;">Ajan analiz edemedi: ${escapeHtml(m.aiError)}</div>`:'';
+  const ai=m.ai; if(!ai||ai.source==='rule') return m.aiError?`<div class="dqr-meta" style="margin-top:8px;">Ajan analiz edemedi: ${escapeHtml(m.aiError)}</div>`:'';
   const lines=intakeAiLines(m)||[];
   const urg={high:'Acil',normal:'',low:''}[ai.urgency]||'';
   return `<div style="margin-top:10px;padding:10px 12px;border-left:3px solid var(--ink,#111);background:rgba(0,0,0,.03);">
@@ -2029,9 +2029,9 @@ function renderGmailIntake(){
           <div style="font-size:13px;font-weight:700;">${escapeHtml(m.subject||'(Konu yok)')}</div>
           <div class="dqr-meta" style="margin-top:5px;">${escapeHtml(m.from||m.fromEmail||'')} · ${escapeHtml(formatGmailIntakeDate(m.date))} · ${escapeHtml(label)}</div>
           <p style="font-size:12px;white-space:pre-wrap;line-height:1.55;margin:12px 0 6px;max-height:180px;overflow:auto;">${escapeHtml(m.text||'')}</p>
-          ${m.attachments&&m.attachments.length?`<div class="dqr-meta">Ekler: ${m.attachments.map(escapeHtml).join(', ')}${m.ai?' · Ajan ekleri okudu.':' · E-posta eki içeriği otomatik okunmadı.'}</div>`:''}
+          ${m.attachments&&m.attachments.length?`<div class="dqr-meta">Ekler: ${m.attachments.map(escapeHtml).join(', ')}${m.ai?.model?' · Ajan analizi var.':' · E-posta eki içeriği otomatik okunmadı.'}</div>`:''}
           ${intakeAiBlock(m)}
-          <div class="dqr-meta" style="margin-top:8px;${m.ai?'display:none;':''}">${matches.length?`Ürün kodu eşleşmesi: ${matches.map(x=>escapeHtml(x.product.code)+(x.quantityFound?' × '+fmtQty(x.qty):' (adet belirtilmemiş)')).join(', ')}`:'Ürün kodu eşleşmedi; ürün ve fiyatı teklif içinde seçilmeli.'}</div>
+          <div class="dqr-meta" style="margin-top:8px;${m.ai?.model?'display:none;':''}">${matches.length?`Ürün kodu eşleşmesi: ${matches.map(x=>escapeHtml(x.product.code)+(x.quantityFound?' × '+fmtQty(x.qty):' (adet belirtilmemiş)')).join(', ')}`:'Ürün kodu eşleşmedi; ürün ve fiyatı teklif içinde seçilmeli.'}</div>
           ${m.error?`<div class="dqr-meta" style="color:var(--danger);margin-top:6px;">Taslak hatası: ${escapeHtml(m.error)}</div>`:''}
         </div><div style="display:flex;gap:6px;flex-direction:column;min-width:132px;">
           ${hasQuote?`<button class="btn btn-ghost" data-intake-open-quote="${escapeAttr(m.quoteId||m.messageId||'')}">Teklifi Aç</button>${!['draft-created','draft-pending'].includes(m.status)?`<button class="btn btn-primary" data-intake-mail="${i}">Gmail Taslağı Hazırla</button>`:''}`:m.status==='new'?`<button class="btn btn-primary" data-intake-create="${i}">Teklif Taslağı Aç</button><button class="btn btn-ghost" data-intake-ignore="${i}">Talep Değil</button>`:''}
@@ -2040,19 +2040,43 @@ function renderGmailIntake(){
         </div></div></article>`;
     }).join(''):'<p class="hint" style="margin-top:24px;">Henüz tespit edilmiş teklif talebi yok.</p>'}
     ${(()=>{ const rej=gmailIntake.map((m,i)=>[m,i]).filter(([m])=>intakeRejected(m)); if(!rej.length) return '';
-      return `<details style="margin-top:22px;"><summary style="cursor:pointer;font-size:13px;font-weight:700;">Elenenler (${rej.length}) · ajan talep değil dedi</summary>
+      return `<details style="margin-top:22px;"><summary style="cursor:pointer;font-size:13px;font-weight:700;">Elenenler (${rej.length})</summary>
       ${rej.map(([m,i])=>`<div style="display:flex;justify-content:space-between;gap:12px;align-items:center;border-bottom:1px solid var(--hairline);padding:9px 0;">
         <div style="min-width:0;"><div style="font-size:12px;font-weight:600;">${escapeHtml(m.subject||'(Konu yok)')}</div>
-        <div class="dqr-meta">${escapeHtml(m.from||m.fromEmail||'')} · ${escapeHtml(INTAKE_CAT[m.ai.category]||'')} · ${escapeHtml(m.ai.reason||'')}</div></div>
+        <div class="dqr-meta">${escapeHtml(m.from||m.fromEmail||'')} · ${escapeHtml(m.status==='ignored'?'Elle elendi':[INTAKE_CAT[m.ai?.category],m.ai?.reason].filter(Boolean).join(' · '))}</div></div>
         <div style="display:flex;gap:6px;flex-shrink:0;">${m.gmailUrl?`<a class="btn btn-ghost" href="${escapeAttr(m.gmailUrl)}" target="_blank" rel="noopener">Gmail’de Aç</a>`:''}<button class="btn btn-ghost" data-intake-restore="${i}">Talep Olarak Al</button></div></div>`).join('')}</details>`; })()}
   </div>`;
 }
-async function saveGmailIntake(){
-  // Sunucunun tuttuğu "okundu" haritasını (seen) koru; silinirse her taramada tüm konuşmalar yeniden okunur.
-  let seen={}; try{ const cur=await stGet('godo:gmail-intake'); if(cur&&cur.value){ const v=JSON.parse(cur.value); seen=v.seen||{};
-    // Ajan sonuçları sunucuda yazılır; yerelde henüz yoksa kaybolmasın.
-    const byId=new Map((v.items||[]).map(x=>[x.messageId,x])); gmailIntake.forEach(x=>{ const o=byId.get(x.messageId); if(o&&o.ai&&!x.ai){ x.ai=o.ai; delete x.aiError; } }); } }catch(e){}
-  await stSet('godo:gmail-intake',JSON.stringify({checkedAt:gmailIntakeCheckedAt,items:gmailIntake,seen}));
+async function updateGmailIntakeItem(item, changes){
+  await ensureFreshSession();
+  const key='godo:gmail-intake', userId=currentUser.id;
+  const rowQuery=()=>sb.from('kv_store');
+  for(let attempt=0;attempt<4;attempt++){
+    const {data:row,error:readError}=await rowQuery().select('value,updated_at').eq('user_id',userId).eq('key',key).maybeSingle();
+    if(readError) throw readError;
+    const intake=JSON.parse(row?.value||'{}');
+    const current=(intake.items||[]).find(x=>x.messageId===item.messageId);
+    if(!current) throw new Error('Bu Gmail talebi artık listede bulunmuyor.');
+    if(changes.override){
+      if(current.status==='ignored') current.status='new';
+      if(current.ai?.is_request===false) current.ai={...current.ai,is_request:true,override:true};
+    }else{
+      if(changes.status==='ignored'&&(current.status!=='new'||current.quoteId)) throw new Error('Bu talep başka bir oturumda güncellendi.');
+      Object.assign(current,changes);
+    }
+    const value=JSON.stringify(intake);
+    const {data:saved,error:writeError}=await rowQuery().update({value}).eq('user_id',userId).eq('key',key).eq('updated_at',row.updated_at).select('updated_at');
+    if(writeError) throw writeError;
+    if(!saved?.length) continue;
+    kvVer.set(key,saved[0].updated_at);
+    kvCache.set(key,{value,at:Date.now()});
+    try{ localStorage.setItem('godo::'+key,value); }catch(e){}
+    Object.assign(item,current);
+    const visible=gmailIntake.find(x=>x.messageId===item.messageId);
+    if(visible&&visible!==item) Object.assign(visible,current);
+    return;
+  }
+  throw new Error('Gmail talepleri eşzamanlı olarak güncellendi. Lütfen tekrar deneyin.');
 }
 async function refreshGmailIntake(){
   if(gmailIntakeBusy||storageMode!=='supabase'||!sb||!currentUser) return false;
@@ -2062,7 +2086,6 @@ async function refreshGmailIntake(){
     if(error) throw error;
     if(!data||!data.ok) throw new Error(data&&data.error||'Gmail kontrolü tamamlanamadı.');
     gmailIntake=data.items||[]; gmailIntakeCheckedAt=data.checkedAt||new Date().toISOString();
-    await saveGmailIntake();
     await autoCreateClearQuotes();
     return true;
   }catch(e){ gmailIntakeError=e.message||String(e); return false; }
@@ -2101,7 +2124,7 @@ async function createQuoteFromIntake(index,opts){
   opts=opts||{};
   const item=gmailIntake[index]; if(!item||item.status!=='new') return;
   const existing=quotesIndex.find(x=>x.sourceMessageId===item.messageId);
-  if(existing){ item.status='quote-created'; item.quoteId=existing.id; await saveGmailIntake(); if(!opts.automatic){ await openQuote(existing.id); activeTab='info'; render(); } return; }
+  if(existing){ await updateGmailIntakeItem(item,{status:'quote-created',quoteId:existing.id}); if(!opts.automatic){ await openQuote(existing.id); activeTab='info'; render(); } return; }
   const match=customerForEmail(item.fromEmail), senderName=String(item.from||'').replace(/<[^>]*>/g,'').replace(/\([^)]*\)/g,'').trim();
   const aiLines=intakeAiLines(item);
   const productMatches=aiLines?aiLines.filter(l=>l.matched):quoteRequestFromEmail(item);
@@ -2120,10 +2143,9 @@ async function createQuoteFromIntake(index,opts){
   const entry={id:draft.id,rootId:draft.rootId,version:draft.version||1,quoteNo:draft.quoteNo,customerName:draft.customer.name||'İsimsiz Müşteri',customerId:draft.customer.customerId||null,date:draft.date,total,currency:draft.currency,status:draft.status,orderStatus:draft.orderStatus||'',lossReason:draft.lossReason||'',irsaliyeNo:draft.irsaliyeNo||'',invoiceNo:draft.invoiceNo||'',paymentStatus:draft.paymentStatus||'',paidAmount:draft.paidAmount||'',paymentDueDate:draft.paymentDueDate||'',paymentTermDays:draft.paymentTermDays||'',qtyTotal:draft.items.filter(it=>it.code||it.desc).reduce((s,it)=>s+(parseFloat(it.qty)||0),0),sourceThreadId:item.threadId||null,sourceMessageId:item.messageId||null,customerSasNo:String(draft.customerSasNo||'').trim(),customerSasDate:String(draft.customerSasDate||''),vatEnabled:!!draft.vatEnabled,vatRate:Number(draft.vatRate)||0};
   await stSet('godo:quote:'+draft.id,JSON.stringify(draft));
   quotesIndex.unshift(entry); await saveIndex();
-  item.status='quote-created'; item.quoteId=draft.id; await saveGmailIntake();
+  await updateGmailIntakeItem(item,{status:'quote-created',quoteId:draft.id});
   if(opts.automatic){
-    try{ item.status='draft-pending'; await saveGmailIntake(); await createGmailDraftForQuote(draft,item); }
-    catch(e){ item.status='quote-created'; item.error=e.message||String(e); await saveGmailIntake(); }
+    await createGmailDraftForQuote(draft,item);
   }else{ await openQuote(draft.id); activeTab='info'; render(); }
 }
 
@@ -8494,16 +8516,24 @@ function quoteReplyText(q=quote){
   return greeting+'\n\nTalebiniz doğrultusunda hazırladığımız teklifimizi ekte değerlendirmenize sunarız.\n\nTeklifimizle ilgili sorularınız veya ek bilgi talepleriniz olması hâlinde memnuniyetle yardımcı oluruz.\n\nİyi çalışmalar dileriz.';
 }
 async function createGmailDraftForQuote(q,sourceItem){
-  if(sourceItem){ sourceItem.status='draft-pending'; sourceItem.error=''; await saveGmailIntake(); if(activeTab==='gmailInbox') render(); }
+  if(sourceItem){ await updateGmailIntakeItem(sourceItem,{status:'draft-pending',error:''}); if(activeTab==='gmailInbox') render(); }
+  let result;
   try{
-  const file=await archiveQuotePdf({download:false},q);
-  const sourceEmail=sourceItem?{threadId:sourceItem.threadId,messageId:sourceItem.messageId,fromEmail:sourceItem.fromEmail}:q.sourceEmail?{threadId:q.sourceEmail.threadId,messageId:q.sourceEmail.messageId,fromEmail:q.sourceEmail.fromEmail}:null;
-  const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('quote-mail-draft',{body:{quoteId:q.id,documentHash:file.contentHash,sourceEmail,replyText:quoteReplyText(q)}});
-  if(error) throw error;
-  if(!data||!data.ok) throw new Error(data&&data.error||'Gmail yanıt taslağı oluşturulamadı.');
-  if(sourceItem){ sourceItem.status='draft-created'; sourceItem.quoteId=q.id; sourceItem.draftUrl=data.gmailUrl; sourceItem.error=''; await saveGmailIntake(); if(activeTab==='gmailInbox') render(); }
-  return data;
-  }catch(e){ if(sourceItem){ sourceItem.status='quote-created'; sourceItem.error=e.message||String(e); await saveGmailIntake(); if(activeTab==='gmailInbox') render(); } throw e; }
+    const file=await archiveQuotePdf({download:false},q);
+    const sourceEmail=sourceItem?{threadId:sourceItem.threadId,messageId:sourceItem.messageId,fromEmail:sourceItem.fromEmail}:q.sourceEmail?{threadId:q.sourceEmail.threadId,messageId:q.sourceEmail.messageId,fromEmail:q.sourceEmail.fromEmail}:null;
+    const {data,error}=await (await ensureFreshSession(), sb.functions).invoke('quote-mail-draft',{body:{quoteId:q.id,documentHash:file.contentHash,sourceEmail,replyText:quoteReplyText(q)}});
+    if(error) throw error;
+    if(!data||!data.ok) throw new Error(data&&data.error||'Gmail yanıt taslağı oluşturulamadı.');
+    result=data;
+  }catch(e){
+    if(sourceItem){ await updateGmailIntakeItem(sourceItem,{status:'quote-created',error:e.message||String(e)}); if(activeTab==='gmailInbox') render(); }
+    throw e;
+  }
+  if(sourceItem){
+    await updateGmailIntakeItem(sourceItem,{status:'draft-created',quoteId:q.id,draftUrl:result.gmailUrl,error:''});
+    if(activeTab==='gmailInbox') render();
+  }
+  return result;
 }
 /* ---- Proforma fatura (teklif → TL + KDV) ---- */
 const PROFORMA_BANKS = [
@@ -8727,10 +8757,10 @@ function attachHandlers(){
   if(activeTab==='gmailInbox'){
     const refresh=document.getElementById('gmailIntakeRefresh');
     if(refresh) refresh.onclick=async()=>{ await refreshGmailIntake(); };
-    document.querySelectorAll('[data-intake-restore]').forEach(btn=>{ btn.onclick=async()=>{ const x=gmailIntake[+btn.dataset.intakeRestore]; if(!x||!x.ai) return; x.ai.is_request=true; x.ai.override=true; await saveGmailIntake(); render(); }; });
-    document.querySelectorAll('[data-intake-create]').forEach(btn=>{ btn.onclick=()=>createQuoteFromIntake(+btn.dataset.intakeCreate); });
-    document.querySelectorAll('[data-intake-mail]').forEach(btn=>{ btn.onclick=async()=>{ const item=gmailIntake[+btn.dataset.intakeMail]; if(!item)return; try{ const qid=item.quoteId||quotesIndex.find(x=>x.sourceMessageId===item.messageId)?.id; if(!qid) throw new Error('Teklif kaydı bulunamadı.'); await openQuote(qid); await createGmailDraftForQuote(quote,item); render(); }catch(e){ item.status='quote-created'; item.error=e.message||String(e); await saveGmailIntake(); render(); alert(item.error); } }; });
-    document.querySelectorAll('[data-intake-ignore]').forEach(btn=>{ btn.onclick=async()=>{ const x=gmailIntake[+btn.dataset.intakeIgnore]; if(x){ x.status='ignored'; await saveGmailIntake(); render(); } }; });
+    document.querySelectorAll('[data-intake-restore]').forEach(btn=>{ btn.onclick=async()=>{ const x=gmailIntake[+btn.dataset.intakeRestore]; if(!x) return; try{ await updateGmailIntakeItem(x,{override:true}); render(); }catch(e){ alert(e.message||String(e)); } }; });
+    document.querySelectorAll('[data-intake-create]').forEach(btn=>{ btn.onclick=async()=>{ try{ await createQuoteFromIntake(+btn.dataset.intakeCreate); }catch(e){ alert(e.message||String(e)); } }; });
+    document.querySelectorAll('[data-intake-mail]').forEach(btn=>{ btn.onclick=async()=>{ const item=gmailIntake[+btn.dataset.intakeMail]; if(!item)return; try{ const qid=item.quoteId||quotesIndex.find(x=>x.sourceMessageId===item.messageId)?.id; if(!qid) throw new Error('Teklif kaydı bulunamadı.'); await openQuote(qid); await createGmailDraftForQuote(quote,item); render(); }catch(e){ render(); alert(e.message||String(e)); } }; });
+    document.querySelectorAll('[data-intake-ignore]').forEach(btn=>{ btn.onclick=async()=>{ const x=gmailIntake[+btn.dataset.intakeIgnore]; if(x){ try{ await updateGmailIntakeItem(x,{status:'ignored'}); render(); }catch(e){ alert(e.message||String(e)); } } }; });
     document.querySelectorAll('[data-intake-open-quote]').forEach(btn=>{ btn.onclick=async()=>{ const value=btn.dataset.intakeOpenQuote; const q=quotesIndex.find(x=>x.id===value||x.sourceMessageId===value); if(q){ await openQuote(q.id); activeTab='info'; render(); } }; });
   }
 
