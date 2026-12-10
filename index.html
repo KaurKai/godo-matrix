@@ -2017,7 +2017,9 @@ function renderGmailIntake(){
   </div>`;
 }
 async function saveGmailIntake(){
-  await stSet('godo:gmail-intake',JSON.stringify({checkedAt:gmailIntakeCheckedAt,items:gmailIntake}));
+  // Sunucunun tuttuğu "okundu" haritasını (seen) koru; silinirse her taramada tüm konuşmalar yeniden okunur.
+  let seen={}; try{ const cur=await stGet('godo:gmail-intake'); if(cur&&cur.value) seen=JSON.parse(cur.value).seen||{}; }catch(e){}
+  await stSet('godo:gmail-intake',JSON.stringify({checkedAt:gmailIntakeCheckedAt,items:gmailIntake,seen}));
 }
 async function refreshGmailIntake(){
   if(gmailIntakeBusy||storageMode!=='supabase'||!sb||!currentUser) return false;
