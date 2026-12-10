@@ -1,4 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2.45.4";
+import * as XLSX from "npm:xlsx@0.18.5";
 
 // Read-only Gmail intake scanner. It never marks mail read, sends mail, or edits Gmail labels.
 const env = (key: string) => (Deno.env.get(key) || "").trim();
@@ -11,6 +12,12 @@ const MAX_BODY_CHARS = 6000;
 // Gmail kota tasarrufu: her çalışmada yalnızca değişen konuşmaları oku, uygulamadan gelen çağrıları 10 dakikada bir tara.
 const MAX_THREADS_PER_RUN = 12;
 const APP_MIN_INTERVAL_MS = 10 * 60 * 1000;
+// Talep ajanı (Claude): ANTHROPIC_API_KEY yoksa adım atlanır, tarama eskisi gibi çalışır.
+const AI_KEY = env("ANTHROPIC_API_KEY");
+const AI_MODEL = env("ANTHROPIC_MODEL") || "claude-haiku-5-5";
+const AI_PER_RUN = 4;
+const AI_TIME_BUDGET_MS = 70_000;
+const MAX_ATTACH = 4, MAX_PDF_BYTES = 8 * 1024 * 1024, MAX_IMG_BYTES = 4 * 1024 * 1024, MAX_SHEET_CHARS = 30000;
 
 function headers(origin: string) {
   return { ...(origin && ORIGINS.has(origin) ? { "Access-Control-Allow-Origin": origin } : {}),
@@ -52,7 +59,12 @@ function htmlText(html: string) {
     .replace(/&gt;/gi, ">").replace(/&#39;|&apos;/gi, "'").replace(/&quot;/gi, '"').replace(/&#(\d+);/g, (_m, n) => String.fromCodePoint(Number(n)))
     .replace(/[\t\u00a0 ]+/g, " ").replace(/\n\s+/g, "\n").trim();
 }
-type Part = { mimeType?: string; body?: { data?: string }; filename?: string; parts?: Part[] };
+type Part = { mimeType?: string; body?: { data?: string; attachmentId?: string; size?: number }; filename?: string; parts?: Part[] };
+type Att = { filename: string; mimeType: string; attachmentId: string; size: number };
+function collectAttachments(part: Part, out: Att[]) {
+  if (part.filename && part.body?.attachmentId) out.push({ filename: part.filename, mimeType: String(part.mimeType || ""), attachmentId: part.body.attachmentId, size: Number(part.body.size || 0) });
+  for (const child of part.parts || []) collectAttachments(child, out);
+}
 function readParts(part: Part, out: { plain: string[]; html: string[]; files: string[] }) {
   if (part.filename) out.files.push(part.filename);
   if (part.body?.data) {
@@ -118,6 +130,102 @@ async function scanInbox(token: string, seen: Record<string, string>) {
   }
   return { found, seen: nextSeen, pending: listed.filter((t) => t.id && nextSeen[t.id] !== String(t.historyId || "")).length };
 }
+// ---------- Talep ajanı ----------
+const AI_TOOL = {
+  name: "record_analysis",
+  description: "E-postanın analiz sonucunu kaydet.",
+  input_schema: {
+    type: "object",
+    properties: {
+      is_request: { type: "boolean", description: "Bir müşterinin Godo'dan fiyat/teklif istediği gerçek bir talep (veya mevcut bir teklif talebinin devamı/revizyonu) ise true." },
+      category: { type: "string", enum: ["customer_rfq", "followup", "order", "supplier_offer", "invoice_payment", "notification", "marketing", "other"] },
+      reason: { type: "string", description: "Sınıflandırmanın tek cümlelik gerekçesi (Türkçe)." },
+      summary: { type: "string", description: "Talebin en fazla iki cümlelik Türkçe özeti." },
+      company: { type: "string", description: "Talep eden firmanın adı (imza, alan adı veya metinden). Bilinmiyorsa boş." },
+      contact_name: { type: "string" }, contact_email: { type: "string" }, contact_phone: { type: "string" },
+      deadline: { type: "string", description: "Teklifin veya teslimatın istendiği tarih, YYYY-AA-GG. Yoksa boş." },
+      urgency: { type: "string", enum: ["low", "normal", "high"] },
+      items: { type: "array", description: "Fiyatı istenen kalemler; e-posta metni ve eklerden.", items: { type: "object", properties: {
+        code: { type: "string", description: "Üretici sipariş kodu, metindeki gibi (örn. 6ES7214-1AG40-0XB0). Yoksa boş." },
+        description: { type: "string" }, brand: { type: "string" },
+        qty: { type: "number", description: "Adet; belirtilmemişse 0." }, unit: { type: "string" },
+        source: { type: "string", enum: ["body", "attachment"] } }, required: ["code", "description", "qty"] } },
+      notes: { type: "string", description: "Teklifi hazırlayan için önemli notlar (alternatif kabul, sertifika, teslim yeri vb.)." },
+    },
+    required: ["is_request", "category", "reason", "summary", "items"],
+  },
+};
+const AI_SYSTEM = `Sen Godo Endüstriyel Otomasyon'un (İzmir; Siemens, Phoenix Contact, Wittenstein, Bonfiglioli, Festo, SICK, Birtaş, Lapp, EAE ürünleri satan endüstriyel otomasyon tedarikçisi ve proje firması) gelen kutusundaki e-postaları ayıklayan asistansın.
+Görevin: e-postanın bir MÜŞTERİNİN Godo'dan fiyat/teklif istediği gerçek bir talep olup olmadığına karar vermek ve talebi teklif hazırlanabilecek şekilde yapılandırmak.
+- is_request=true yalnızca: müşteri ürün/hizmet için fiyat, teklif, fiyat revizyonu istiyorsa ya da mevcut bir teklif talebine yeni kalem/adet/soru ekliyorsa (category followup).
+- is_request=false: Godo'ya TEDARİKÇİNİN gönderdiği teklif/fiyat (supplier_offer), sipariş/PO (order), fatura/ödeme/ekstre (invoice_payment), sistem bildirimleri, Google/Microsoft hesap mailleri (notification), bülten/kampanya/reklam (marketing), diğer her şey.
+- Godo'nun kendi gönderdiği mesajlar konuşma geçmişinde "GODO" olarak işaretlidir; analiz edilecek mesaj en son dış mesajdır.
+- Kalemleri hem e-posta metninden hem eklerden (PDF, Excel, görsel) çıkar. Sipariş kodunu metinde yazıldığı gibi koru, uydurma. Adet yoksa 0 yaz.
+- Firma adını imzadan, alan adından veya ekteki antetten çıkar. Tüm metin alanları Türkçe olsun.
+Sonucu yalnızca record_analysis aracıyla bildir.`;
+const toStd64 = (s: string) => s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - s.length % 4) % 4);
+async function attachmentBlocks(token: string, gmailId: string, atts: Att[]) {
+  const blocks: unknown[] = [], notes: string[] = [];
+  for (const a of atts.slice(0, MAX_ATTACH)) {
+    const name = a.filename, low = name.toLowerCase(), mt = a.mimeType.toLowerCase();
+    const isPdf = mt === "application/pdf" || low.endsWith(".pdf");
+    const isSheet = /\.(xlsx|xlsm|xls|csv)$/.test(low) || mt.includes("spreadsheet") || mt.includes("ms-excel") || mt === "text/csv";
+    const isImg = /^image\/(png|jpe?g|gif|webp)$/.test(mt);
+    if (!isPdf && !isSheet && !isImg) { notes.push(name + " (okunmadı: desteklenmeyen tür)"); continue; }
+    if ((isPdf && a.size > MAX_PDF_BYTES) || (isImg && a.size > MAX_IMG_BYTES) || a.size > 15 * 1024 * 1024) { notes.push(name + " (okunmadı: çok büyük)"); continue; }
+    try {
+      const data = await gmailJson(token, `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(gmailId)}/attachments/${encodeURIComponent(a.attachmentId)}`);
+      const b64 = toStd64(String(data.data || ""));
+      if (isPdf) { blocks.push({ type: "text", text: `Ek: ${name}` }, { type: "document", source: { type: "base64", media_type: "application/pdf", data: b64 } }); }
+      else if (isImg) { blocks.push({ type: "text", text: `Ek (görsel): ${name}` }, { type: "image", source: { type: "base64", media_type: mt === "image/jpg" ? "image/jpeg" : mt, data: b64 } }); }
+      else {
+        const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const wb = low.endsWith(".csv") ? XLSX.read(new TextDecoder().decode(bin), { type: "string" }) : XLSX.read(bin, { type: "array" });
+        let csv = "";
+        for (const sn of wb.SheetNames.slice(0, 5)) csv += `--- Sayfa: ${sn} ---\n` + XLSX.utils.sheet_to_csv(wb.Sheets[sn], { blankrows: false }) + "\n";
+        blocks.push({ type: "text", text: `Ek (tablo): ${name}\n${csv.slice(0, MAX_SHEET_CHARS)}${csv.length > MAX_SHEET_CHARS ? "\n…(kısaltıldı)" : ""}` });
+      }
+    } catch (e) { notes.push(name + " (okunamadı: " + (e instanceof Error ? e.message : "hata").slice(0, 80) + ")"); }
+  }
+  return { blocks, notes };
+}
+async function analyzeItem(token: string, item: Record<string, unknown>) {
+  const thread = await gmailJson(token, "https://gmail.googleapis.com/gmail/v1/users/me/threads/" + encodeURIComponent(String(item.threadId)) + "?format=full");
+  const msgs = (thread.messages || []) as Array<{ id: string; internalDate?: string; payload?: Part; snippet?: string }>;
+  const view = msgs.map((m) => {
+    const h = messageHeaders(m as never); const parts = { plain: [] as string[], html: [] as string[], files: [] as string[] };
+    if (m.payload) readParts(m.payload, parts);
+    const atts: Att[] = []; if (m.payload) collectAttachments(m.payload, atts);
+    return { id: m.id, date: Number(m.internalDate || 0), from: cleanHeader(h.from), fromEmail: emailOf(h.from || ""), messageId: cleanHeader(h["message-id"]),
+      subject: cleanHeader(h.subject), body: (parts.plain.join("\n") || parts.html.map(htmlText).join("\n") || String(m.snippet || "")), atts };
+  }).sort((a, b) => a.date - b.date);
+  const target = view.find((m) => m.messageId === item.messageId) || view.filter((m) => m.fromEmail !== SENDER).at(-1);
+  if (!target) throw new Error("Mesaj bulunamadı.");
+  const history = view.filter((m) => m !== target && m.date <= target.date).slice(-4)
+    .map((m) => `[${m.fromEmail === SENDER ? "GODO" : m.from}] ${new Date(m.date).toISOString().slice(0, 10)}\n${m.body.slice(0, 1500)}`).join("\n\n");
+  const { blocks, notes } = await attachmentBlocks(token, target.id, target.atts);
+  const text = `${history ? "KONUŞMA GEÇMİŞİ (eskiden yeniye):\n" + history + "\n\n" : ""}ANALİZ EDİLECEK MESAJ\nKimden: ${target.from}\nTarih: ${new Date(target.date).toISOString()}\nKonu: ${target.subject}\nEkler: ${target.atts.map((a) => a.filename).join(", ") || "yok"}${notes.length ? "\nOkunamayan ekler: " + notes.join("; ") : ""}\n\n${target.body.slice(0, 12000)}`;
+  const res = await fetch("https://api.anthropic.com/v1/messages", { method: "POST",
+    headers: { "x-api-key": AI_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+    body: JSON.stringify({ model: AI_MODEL, max_tokens: 4096, system: AI_SYSTEM, tools: [AI_TOOL], tool_choice: { type: "tool", name: "record_analysis" },
+      messages: [{ role: "user", content: [...blocks, { type: "text", text }] }] }) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error("Claude API (" + res.status + "): " + String(data?.error?.message || "").slice(0, 200));
+  const out = (data.content || []).find((c: { type: string }) => c.type === "tool_use")?.input;
+  if (!out || typeof out.is_request !== "boolean") throw new Error("Ajan yanıtı okunamadı.");
+  return { ...out, model: AI_MODEL, at: new Date().toISOString(), unreadAttachments: notes };
+}
+async function runAgent(token: string, items: Record<string, unknown>[]) {
+  if (!AI_KEY) return 0;
+  const started = Date.now(); let done = 0;
+  const queue = items.filter((i) => i.status === "new" && !i.ai && Number(i.aiTries || 0) < 3).slice(0, AI_PER_RUN);
+  for (const item of queue) {
+    if (Date.now() - started > AI_TIME_BUDGET_MS) break;
+    try { item.ai = await analyzeItem(token, item); delete item.aiError; done++; }
+    catch (e) { item.aiTries = Number(item.aiTries || 0) + 1; item.aiError = e instanceof Error ? e.message : String(e); }
+  }
+  return done;
+}
 function mergeIntake(previous: Record<string, unknown>[], incoming: Record<string, unknown>[]) {
   const byMessage = new Map(previous.map((item) => [String(item.messageId || item.id), item]));
   for (const fresh of incoming) {
@@ -178,7 +286,9 @@ Deno.serve(async (req: Request) => {
     const scan = await scanInbox(token, (stored.seen || {}) as Record<string, string>);
     const items = mergeIntake(previous, scan.found);
     await saveIntake(admin, identity.userId, items, scan.seen);
-    return reply({ ok: true, checkedAt: new Date().toISOString(), found: scan.found.length, pending: scan.pending, items }, 200, origin);
+    const analyzed = await runAgent(token, items);
+    if (analyzed || items.some((i) => i.aiError)) await saveIntake(admin, identity.userId, items, scan.seen);
+    return reply({ ok: true, checkedAt: new Date().toISOString(), found: scan.found.length, pending: scan.pending, analyzed, agent: !!AI_KEY, items }, 200, origin);
   } catch (error) {
     return reply({ ok: false, error: error instanceof Error ? error.message : "Gmail kontrolü başarısız." }, 400, origin);
   }

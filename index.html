@@ -1687,7 +1687,7 @@ function navGroups(){
   const editorActive = isEditorTab(activeTab);
   return [
     { key:'satis', label:'Satış', items:[
-      { tab:'gmailInbox', label:'Gmail Talepleri', on: activeTab==='gmailInbox', n: gmailIntake.filter(x=>x.status==='new').length },
+      { tab:'gmailInbox', label:'Gmail Talepleri', on: activeTab==='gmailInbox', n: intakeNewCount() },
       { tab:'list', label:'Teklifler', on: activeTab==='list' || editorActive },
       { tab:'proposalsList', label:'Proje Teklifleri', on: activeTab==='proposalsList' || isProposalTab(activeTab) },
       { tab:'orders', label:'Siparişler', on: activeTab==='orders', n: readyOrders().length },
@@ -1989,15 +1989,39 @@ function quoteRequestFromEmail(item){
 function formatGmailIntakeDate(value){
   const d=new Date(value); return Number.isNaN(d.getTime())?'':new Intl.DateTimeFormat('tr-TR',{dateStyle:'medium',timeStyle:'short'}).format(d);
 }
+const INTAKE_CAT={customer_rfq:'Teklif talebi',followup:'Teklif devamı',order:'Sipariş',supplier_offer:'Tedarikçi teklifi',invoice_payment:'Fatura / ödeme',notification:'Bildirim',marketing:'Reklam / bülten',other:'Diğer'};
+const intakeRejected = m => !!(m.ai && m.ai.is_request===false);
+function intakeNewCount(){ return gmailIntake.filter(x=>x.status==='new'&&!intakeRejected(x)).length; }
+const normCode = s => String(s||'').toLocaleUpperCase('tr-TR').replace(/[\s\-_.\/]/g,'');
+function intakeAiLines(item){
+  const ai=item&&item.ai; if(!ai||!Array.isArray(ai.items)||!ai.items.length) return null;
+  const byCode=new Map(); products.forEach(p=>{ const k=normCode(p.code); if(k&&!byCode.has(k)) byCode.set(k,p); });
+  return ai.items.map(x=>{ const p=byCode.get(normCode(x.code)); const qty=Number(x.qty)>0?Number(x.qty):1;
+    return p?{ product:p, qty, matched:true, src:x }:{ product:null, qty, matched:false, src:x }; });
+}
+function intakeAiBlock(m){
+  const ai=m.ai; if(!ai) return m.aiError?`<div class="dqr-meta" style="margin-top:8px;">Ajan analiz edemedi: ${escapeHtml(m.aiError)}</div>`:'';
+  const lines=intakeAiLines(m)||[];
+  const urg={high:'Acil',normal:'',low:''}[ai.urgency]||'';
+  return `<div style="margin-top:10px;padding:10px 12px;border-left:3px solid var(--ink,#111);background:rgba(0,0,0,.03);">
+    <div style="font-size:12px;font-weight:700;">${escapeHtml(INTAKE_CAT[ai.category]||'Talep')}${ai.company?' · '+escapeHtml(ai.company):''}${ai.deadline?' · Termin '+escapeHtml(formatDate(ai.deadline)):''}${urg?` · <span style="color:var(--danger);">${urg}</span>`:''}</div>
+    ${ai.summary?`<div style="font-size:12px;margin-top:4px;">${escapeHtml(ai.summary)}</div>`:''}
+    ${(ai.contact_name||ai.contact_phone)?`<div class="dqr-meta" style="margin-top:4px;">${escapeHtml([ai.contact_name,ai.contact_phone].filter(Boolean).join(' · '))}</div>`:''}
+    ${lines.length?`<table style="width:100%;font-size:12px;margin-top:8px;border-collapse:collapse;">${lines.map(l=>`<tr><td style="padding:2px 8px 2px 0;font-family:monospace;">${escapeHtml(l.src.code||'—')}</td><td style="padding:2px 8px;">${escapeHtml(l.src.description||'')}${l.src.brand?' <span class="dqr-meta">('+escapeHtml(l.src.brand)+')</span>':''}</td><td style="padding:2px 8px;text-align:right;white-space:nowrap;">${Number(l.src.qty)>0?fmtQty(l.src.qty)+' '+escapeHtml(l.src.unit||'adet'):'<span class="dqr-meta">adet yok</span>'}</td><td style="padding:2px 0;white-space:nowrap;" class="dqr-meta">${l.matched?'✓ Matrix\'te var':'yeni ürün'}</td></tr>`).join('')}</table>`:''}
+    ${ai.notes?`<div class="dqr-meta" style="margin-top:6px;">Not: ${escapeHtml(ai.notes)}</div>`:''}
+    ${(ai.unreadAttachments||[]).length?`<div class="dqr-meta" style="margin-top:4px;">${escapeHtml(ai.unreadAttachments.join('; '))}</div>`:''}
+  </div>`;
+}
 function renderGmailIntake(){
-  const pending=gmailIntake.filter(x=>x.status==='new').length;
+  const pending=intakeNewCount();
   const err=gmailIntakeError?`<div class="ready-note" style="border-left-color:var(--danger);margin-bottom:12px;">${escapeHtml(gmailIntakeError)}</div>`:'';
   const state=gmailIntakeBusy?'Gmail kontrol ediliyor…':gmailIntakeCheckedAt?'Son kontrol: '+formatGmailIntakeDate(gmailIntakeCheckedAt):'Henüz kontrol edilmedi';
   return `<div class="panel" style="max-width:1200px;">
     <div class="subhead-row" style="margin-bottom:8px;align-items:center;"><div><h2 style="margin:0;">Gmail Teklif Talepleri</h2><p class="hint" style="margin:5px 0 0;">${pending} yeni talep · ${escapeHtml(state)} · Gelen kutusu değişiklik yapılmadan okunur.</p></div>
       <button class="btn btn-ghost" id="gmailIntakeRefresh" ${gmailIntakeBusy?'disabled':''}>${gmailIntakeBusy?'Kontrol ediliyor…':'Şimdi Kontrol Et'}</button></div>
     ${err}
-    ${gmailIntake.length?gmailIntake.map((m,i)=>{
+    ${gmailIntake.some(m=>!intakeRejected(m))?gmailIntake.map((m,i)=>{
+      if(intakeRejected(m)) return '';
       const matches=quoteRequestFromEmail(m), hasQuote=!!m.quoteId||quotesIndex.some(q=>q.sourceMessageId===m.messageId);
       const label=m.status==='ignored'?'Göz ardı edildi':m.status==='draft-created'?'Yanıt taslağı hazır':m.status==='draft-pending'?'PDF ve yanıt taslağı hazırlanıyor':hasQuote?'Teklif açıldı':'Yeni talep';
       return `<article style="border:1px solid var(--hairline);border-radius:6px;padding:14px 16px;margin-top:12px;">
@@ -2005,8 +2029,9 @@ function renderGmailIntake(){
           <div style="font-size:13px;font-weight:700;">${escapeHtml(m.subject||'(Konu yok)')}</div>
           <div class="dqr-meta" style="margin-top:5px;">${escapeHtml(m.from||m.fromEmail||'')} · ${escapeHtml(formatGmailIntakeDate(m.date))} · ${escapeHtml(label)}</div>
           <p style="font-size:12px;white-space:pre-wrap;line-height:1.55;margin:12px 0 6px;max-height:180px;overflow:auto;">${escapeHtml(m.text||'')}</p>
-          ${m.attachments&&m.attachments.length?`<div class="dqr-meta">Ekler: ${m.attachments.map(escapeHtml).join(', ')} · E-posta eki içeriği otomatik okunmadı.</div>`:''}
-          <div class="dqr-meta" style="margin-top:8px;">${matches.length?`Ürün kodu eşleşmesi: ${matches.map(x=>escapeHtml(x.product.code)+(x.quantityFound?' × '+fmtQty(x.qty):' (adet belirtilmemiş)')).join(', ')}`:'Ürün kodu eşleşmedi; ürün ve fiyatı teklif içinde seçilmeli.'}</div>
+          ${m.attachments&&m.attachments.length?`<div class="dqr-meta">Ekler: ${m.attachments.map(escapeHtml).join(', ')}${m.ai?' · Ajan ekleri okudu.':' · E-posta eki içeriği otomatik okunmadı.'}</div>`:''}
+          ${intakeAiBlock(m)}
+          <div class="dqr-meta" style="margin-top:8px;${m.ai?'display:none;':''}">${matches.length?`Ürün kodu eşleşmesi: ${matches.map(x=>escapeHtml(x.product.code)+(x.quantityFound?' × '+fmtQty(x.qty):' (adet belirtilmemiş)')).join(', ')}`:'Ürün kodu eşleşmedi; ürün ve fiyatı teklif içinde seçilmeli.'}</div>
           ${m.error?`<div class="dqr-meta" style="color:var(--danger);margin-top:6px;">Taslak hatası: ${escapeHtml(m.error)}</div>`:''}
         </div><div style="display:flex;gap:6px;flex-direction:column;min-width:132px;">
           ${hasQuote?`<button class="btn btn-ghost" data-intake-open-quote="${escapeAttr(m.quoteId||m.messageId||'')}">Teklifi Aç</button>${!['draft-created','draft-pending'].includes(m.status)?`<button class="btn btn-primary" data-intake-mail="${i}">Gmail Taslağı Hazırla</button>`:''}`:m.status==='new'?`<button class="btn btn-primary" data-intake-create="${i}">Teklif Taslağı Aç</button><button class="btn btn-ghost" data-intake-ignore="${i}">Talep Değil</button>`:''}
@@ -2014,11 +2039,19 @@ function renderGmailIntake(){
           ${m.status==='draft-created'?`<a class="btn btn-ghost" style="text-align:center;" href="${escapeAttr(m.draftUrl||'https://mail.google.com/mail/u/0/#drafts')}" target="_blank" rel="noopener">Yanıt Taslağını Aç</a>`:''}
         </div></div></article>`;
     }).join(''):'<p class="hint" style="margin-top:24px;">Henüz tespit edilmiş teklif talebi yok.</p>'}
+    ${(()=>{ const rej=gmailIntake.map((m,i)=>[m,i]).filter(([m])=>intakeRejected(m)); if(!rej.length) return '';
+      return `<details style="margin-top:22px;"><summary style="cursor:pointer;font-size:13px;font-weight:700;">Elenenler (${rej.length}) · ajan talep değil dedi</summary>
+      ${rej.map(([m,i])=>`<div style="display:flex;justify-content:space-between;gap:12px;align-items:center;border-bottom:1px solid var(--hairline);padding:9px 0;">
+        <div style="min-width:0;"><div style="font-size:12px;font-weight:600;">${escapeHtml(m.subject||'(Konu yok)')}</div>
+        <div class="dqr-meta">${escapeHtml(m.from||m.fromEmail||'')} · ${escapeHtml(INTAKE_CAT[m.ai.category]||'')} · ${escapeHtml(m.ai.reason||'')}</div></div>
+        <div style="display:flex;gap:6px;flex-shrink:0;">${m.gmailUrl?`<a class="btn btn-ghost" href="${escapeAttr(m.gmailUrl)}" target="_blank" rel="noopener">Gmail’de Aç</a>`:''}<button class="btn btn-ghost" data-intake-restore="${i}">Talep Olarak Al</button></div></div>`).join('')}</details>`; })()}
   </div>`;
 }
 async function saveGmailIntake(){
   // Sunucunun tuttuğu "okundu" haritasını (seen) koru; silinirse her taramada tüm konuşmalar yeniden okunur.
-  let seen={}; try{ const cur=await stGet('godo:gmail-intake'); if(cur&&cur.value) seen=JSON.parse(cur.value).seen||{}; }catch(e){}
+  let seen={}; try{ const cur=await stGet('godo:gmail-intake'); if(cur&&cur.value){ const v=JSON.parse(cur.value); seen=v.seen||{};
+    // Ajan sonuçları sunucuda yazılır; yerelde henüz yoksa kaybolmasın.
+    const byId=new Map((v.items||[]).map(x=>[x.messageId,x])); gmailIntake.forEach(x=>{ const o=byId.get(x.messageId); if(o&&o.ai&&!x.ai){ x.ai=o.ai; delete x.aiError; } }); } }catch(e){}
   await stSet('godo:gmail-intake',JSON.stringify({checkedAt:gmailIntakeCheckedAt,items:gmailIntake,seen}));
 }
 async function refreshGmailIntake(){
@@ -2049,7 +2082,7 @@ function customerForEmail(email){
   return found.length===1?found[0]:null;
 }
 function canAutoCreateQuote(item){
-  if(!item||item.status!=='new'||(item.attachments||[]).length||!customerForEmail(item.fromEmail)) return false;
+  if(!item||item.status!=='new'||intakeRejected(item)||(item.attachments||[]).length||!customerForEmail(item.fromEmail)) return false;
   const matches=quoteRequestFromEmail(item);
   if(!matches.length||matches.length>100||matches.some(m=>!m.quantityFound||!(parseFloat(m.qty)>0)||!(lineUnitPrice({useCalc:true,listPrice:m.product.listPrice,discount:m.product.discount})>0))) return false;
   const codes=matches.map(m=>String(m.product.code||'').toLocaleLowerCase('tr-TR'));
@@ -2070,11 +2103,18 @@ async function createQuoteFromIntake(index,opts){
   const existing=quotesIndex.find(x=>x.sourceMessageId===item.messageId);
   if(existing){ item.status='quote-created'; item.quoteId=existing.id; await saveGmailIntake(); if(!opts.automatic){ await openQuote(existing.id); activeTab='info'; render(); } return; }
   const match=customerForEmail(item.fromEmail), senderName=String(item.from||'').replace(/<[^>]*>/g,'').replace(/\([^)]*\)/g,'').trim();
-  const productMatches=quoteRequestFromEmail(item);
+  const aiLines=intakeAiLines(item);
+  const productMatches=aiLines?aiLines.filter(l=>l.matched):quoteRequestFromEmail(item);
   const draft=emptyQuote(); draft.id=crypto.randomUUID(); draft.rootId=draft.id; draft.quoteNo=nextQuoteNo();
   draft.customer.contactEmail=item.fromEmail||''; draft.customer.contactName=match?(match.contact.name||senderName):senderName;
   if(match){ draft.customer.customerId=match.customer.id; draft.customer.name=match.customer.name; draft.customer.address=match.customer.address||''; draft.customer.taxOffice=match.customer.taxOffice||''; draft.customer.taxNo=match.customer.taxNo||''; applyCustomerDefaultsToQuote(match.customer,draft); }
-  draft.items=productMatches.length?productMatches.map(({product:p,qty})=>({ id:crypto.randomUUID(),productId:p.id,code:p.code,desc:p.desc,delivery:p.delivery||'',qty,listPrice:p.listPrice||'',buyDiscount:p.buyDiscount||'',discount:p.discount||'',unitPrice:'',useCalc:!!p.listPrice })): [blankItem()];
+  if(!match&&item.ai){ const fc=foldTR(item.ai.company||''); const c=fc&&customers.find(c=>{ const n=foldTR(c.name||''); return n&&(n.includes(fc)||fc.includes(n)); });
+    if(c){ draft.customer.customerId=c.id; draft.customer.name=c.name; draft.customer.address=c.address||''; draft.customer.taxOffice=c.taxOffice||''; draft.customer.taxNo=c.taxNo||''; applyCustomerDefaultsToQuote(c,draft); }
+    else if(item.ai.company) draft.customer.name=item.ai.company;
+    if(item.ai.contact_name) draft.customer.contactName=item.ai.contact_name; }
+  if(aiLines) draft.items=aiLines.map(l=>l.matched?{ id:crypto.randomUUID(),productId:l.product.id,code:l.product.code,desc:l.product.desc,delivery:l.product.delivery||'',qty:l.qty,listPrice:l.product.listPrice||'',buyDiscount:l.product.buyDiscount||'',discount:l.product.discount||'',unitPrice:'',useCalc:!!l.product.listPrice }
+    :{ ...blankItem(), code:l.src.code||'', desc:[l.src.brand,l.src.description].filter(Boolean).join(' — '), qty:l.qty });
+  else draft.items=productMatches.length?productMatches.map(({product:p,qty})=>({ id:crypto.randomUUID(),productId:p.id,code:p.code,desc:p.desc,delivery:p.delivery||'',qty,listPrice:p.listPrice||'',buyDiscount:p.buyDiscount||'',discount:p.discount||'',unitPrice:'',useCalc:!!p.listPrice })): [blankItem()];
   draft.sourceEmail={threadId:item.threadId,messageId:item.messageId,from:item.from,fromEmail:item.fromEmail,subject:item.subject,date:item.date,attachments:item.attachments||[]};
   const total=computeTotals(draft).grand;
   const entry={id:draft.id,rootId:draft.rootId,version:draft.version||1,quoteNo:draft.quoteNo,customerName:draft.customer.name||'İsimsiz Müşteri',customerId:draft.customer.customerId||null,date:draft.date,total,currency:draft.currency,status:draft.status,orderStatus:draft.orderStatus||'',lossReason:draft.lossReason||'',irsaliyeNo:draft.irsaliyeNo||'',invoiceNo:draft.invoiceNo||'',paymentStatus:draft.paymentStatus||'',paidAmount:draft.paidAmount||'',paymentDueDate:draft.paymentDueDate||'',paymentTermDays:draft.paymentTermDays||'',qtyTotal:draft.items.filter(it=>it.code||it.desc).reduce((s,it)=>s+(parseFloat(it.qty)||0),0),sourceThreadId:item.threadId||null,sourceMessageId:item.messageId||null,customerSasNo:String(draft.customerSasNo||'').trim(),customerSasDate:String(draft.customerSasDate||''),vatEnabled:!!draft.vatEnabled,vatRate:Number(draft.vatRate)||0};
@@ -8687,6 +8727,7 @@ function attachHandlers(){
   if(activeTab==='gmailInbox'){
     const refresh=document.getElementById('gmailIntakeRefresh');
     if(refresh) refresh.onclick=async()=>{ await refreshGmailIntake(); };
+    document.querySelectorAll('[data-intake-restore]').forEach(btn=>{ btn.onclick=async()=>{ const x=gmailIntake[+btn.dataset.intakeRestore]; if(!x||!x.ai) return; x.ai.is_request=true; x.ai.override=true; await saveGmailIntake(); render(); }; });
     document.querySelectorAll('[data-intake-create]').forEach(btn=>{ btn.onclick=()=>createQuoteFromIntake(+btn.dataset.intakeCreate); });
     document.querySelectorAll('[data-intake-mail]').forEach(btn=>{ btn.onclick=async()=>{ const item=gmailIntake[+btn.dataset.intakeMail]; if(!item)return; try{ const qid=item.quoteId||quotesIndex.find(x=>x.sourceMessageId===item.messageId)?.id; if(!qid) throw new Error('Teklif kaydı bulunamadı.'); await openQuote(qid); await createGmailDraftForQuote(quote,item); render(); }catch(e){ item.status='quote-created'; item.error=e.message||String(e); await saveGmailIntake(); render(); alert(item.error); } }; });
     document.querySelectorAll('[data-intake-ignore]').forEach(btn=>{ btn.onclick=async()=>{ const x=gmailIntake[+btn.dataset.intakeIgnore]; if(x){ x.status='ignored'; await saveGmailIntake(); render(); } }; });
