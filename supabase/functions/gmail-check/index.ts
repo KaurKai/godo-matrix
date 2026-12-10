@@ -8,6 +8,9 @@ const KEY = "godo:gmail-intake";
 const KEEP_DAYS = 90;
 const MAX_ITEMS = 200;
 const MAX_BODY_CHARS = 6000;
+// Gmail kota tasarrufu: her çalışmada yalnızca değişen konuşmaları oku, uygulamadan gelen çağrıları 10 dakikada bir tara.
+const MAX_THREADS_PER_RUN = 12;
+const APP_MIN_INTERVAL_MS = 10 * 60 * 1000;
 
 function headers(origin: string) {
   return { ...(origin && ORIGINS.has(origin) ? { "Access-Control-Allow-Origin": origin } : {}),
@@ -80,14 +83,18 @@ async function gmailJson(token: string, url: string) {
 function messageHeaders(msg: { payload?: { headers?: Array<{ name: string; value: string }> } }) {
   return Object.fromEntries((msg.payload?.headers || []).map((h) => [String(h.name).toLowerCase(), String(h.value)]));
 }
-async function scanInbox(token: string) {
+async function scanInbox(token: string, seen: Record<string, string>) {
   const profile = await gmailJson(token, "https://gmail.googleapis.com/gmail/v1/users/me/profile");
   if (String(profile.emailAddress || "").toLowerCase() !== SENDER) throw new Error("Gmail okuma hesabı GMAIL_SENDER adresiyle eşleşmiyor.");
-  const query = new URLSearchParams({ q: "in:inbox newer_than:90d -from:me {teklif fiyat fiyatlandırma quotation quote pricing price rfq}", maxResults: "100" });
-  const listing = await gmailJson(token, "https://gmail.googleapis.com/gmail/v1/users/me/messages?" + query);
-  const threadIds = [...new Set((listing.messages || []).map((m: { threadId?: string }) => m.threadId).filter(Boolean))].slice(0, 60) as string[];
+  const query = new URLSearchParams({ q: "in:inbox newer_than:90d -from:me {teklif fiyat fiyatlandırma quotation quote pricing price rfq}", maxResults: "60" });
+  const listing = await gmailJson(token, "https://gmail.googleapis.com/gmail/v1/users/me/threads?" + query);
+  const listed = (listing.threads || []) as Array<{ id: string; historyId?: string }>;
+  const changed = listed.filter((t) => t.id && seen[t.id] !== String(t.historyId || "")).slice(0, MAX_THREADS_PER_RUN);
+  const nextSeen: Record<string, string> = {};
+  for (const t of listed) if (seen[t.id]) nextSeen[t.id] = seen[t.id];
   const found: Record<string, unknown>[] = [];
-  for (const threadId of threadIds) {
+  for (const { id: threadId, historyId } of changed) {
+    nextSeen[threadId] = String(historyId || "");
     const thread = await gmailJson(token, "https://gmail.googleapis.com/gmail/v1/users/me/threads/" + encodeURIComponent(threadId) + "?format=full");
     const messages = thread.messages || [];
     if (!messages.length) continue;
@@ -109,7 +116,7 @@ async function scanInbox(token: string) {
       attachments: request.files, gmailUrl: "https://mail.google.com/mail/u/0/#all/" + encodeURIComponent(threadId),
       isQuoteRequest: true, status: "new" });
   }
-  return found;
+  return { found, seen: nextSeen, pending: listed.filter((t) => t.id && nextSeen[t.id] !== String(t.historyId || "")).length };
 }
 function mergeIntake(previous: Record<string, unknown>[], incoming: Record<string, unknown>[]) {
   const byMessage = new Map(previous.map((item) => [String(item.messageId || item.id), item]));
@@ -123,8 +130,8 @@ function mergeIntake(previous: Record<string, unknown>[], incoming: Record<strin
   return [...byMessage.values()].filter((item) => Date.parse(String(item.date || "")) >= cutoff)
     .sort((a, b) => Date.parse(String(b.date || "")) - Date.parse(String(a.date || ""))).slice(0, MAX_ITEMS);
 }
-async function saveIntake(admin: ReturnType<typeof createClient>, userId: string, items: Record<string, unknown>[]) {
-  const value = JSON.stringify({ checkedAt: new Date().toISOString(), items });
+async function saveIntake(admin: ReturnType<typeof createClient>, userId: string, items: Record<string, unknown>[], seen: Record<string, string>) {
+  const value = JSON.stringify({ checkedAt: new Date().toISOString(), items, seen });
   const { error } = await admin.from("kv_store").upsert({ user_id: userId, key: KEY, value }, { onConflict: "user_id,key" });
   if (error) throw new Error("Gmail talepleri Matrix'e kaydedilemedi: " + error.message);
 }
@@ -160,14 +167,18 @@ Deno.serve(async (req: Request) => {
       throw new Error("Gmail okuma ayarları eksik. GMAIL_REFRESH_TOKEN_READ secret gerekli.");
     const admin = createClient(env("SUPABASE_URL"), adminKey(), { auth: { persistSession: false } });
     const identity = await getIdentity(req, admin);
-    const token = await googleAccessToken();
-    const fresh = await scanInbox(token);
     const { data: row, error } = await admin.from("kv_store").select("value").eq("user_id", identity.userId).eq("key", KEY).maybeSingle();
     if (error) throw new Error("Gelen kutusu durumu okunamadı: " + error.message);
-    const previous = row?.value ? (JSON.parse(row.value).items || []) as Record<string, unknown>[] : [];
-    const items = mergeIntake(previous, fresh);
-    await saveIntake(admin, identity.userId, items);
-    return reply({ ok: true, checkedAt: new Date().toISOString(), found: fresh.length, items }, 200, origin);
+    const stored = row?.value ? JSON.parse(row.value) : {};
+    const previous = (stored.items || []) as Record<string, unknown>[];
+    const lastAt = Date.parse(String(stored.checkedAt || "")) || 0;
+    if (!identity.cron && Date.now() - lastAt < APP_MIN_INTERVAL_MS)
+      return reply({ ok: true, checkedAt: stored.checkedAt, found: 0, items: previous, cached: true }, 200, origin);
+    const token = await googleAccessToken();
+    const scan = await scanInbox(token, (stored.seen || {}) as Record<string, string>);
+    const items = mergeIntake(previous, scan.found);
+    await saveIntake(admin, identity.userId, items, scan.seen);
+    return reply({ ok: true, checkedAt: new Date().toISOString(), found: scan.found.length, pending: scan.pending, items }, 200, origin);
   } catch (error) {
     return reply({ ok: false, error: error instanceof Error ? error.message : "Gmail kontrolü başarısız." }, 400, origin);
   }
