@@ -36,7 +36,7 @@ Deno.serve(async (req) => {
     if (!EMAIL.test(to)) return json({ ok: false, error: "Alıcı e-posta adresi geçersiz." }, o, 400);
     if (!subject || !html || html.length > 200000 || text.length > 50000) return json({ ok: false, error: "Mail içeriği geçersiz." }, o, 400);
     const mx = "mx_" + crypto.randomUUID().replace(/-/g, "");
-    const raw = [`From: ${hdr(env("DUNNING_FROM_NAME") || "Muhasebe Sorumlusu")} <${FROM}>`, `To: ${to}`, ...(CC && CC.toLowerCase() !== to.toLowerCase() ? [`Cc: ${CC}`] : []), `Reply-To: ${FROM}`, `Subject: ${hdr(subject)}`, `Message-ID: <${crypto.randomUUID()}@godo.tr>`, "MIME-Version: 1.0", `Content-Type: multipart/alternative; boundary="${mx}"`].join("\r\n") + "\r\n\r\n" +
+    const raw = [`From: ${hdr(env("DUNNING_FROM_NAME") || "Muhasebe")} <${FROM}>`, `To: ${to}`, ...(CC && CC.toLowerCase() !== to.toLowerCase() ? [`Cc: ${CC}`] : []), `Reply-To: ${FROM}`, `Subject: ${hdr(subject)}`, `Message-ID: <${crypto.randomUUID()}@godo.tr>`, "MIME-Version: 1.0", `Content-Type: multipart/alternative; boundary="${mx}"`].join("\r\n") + "\r\n\r\n" +
       [`--${mx}`, 'Content-Type: text/plain; charset="UTF-8"', "Content-Transfer-Encoding: base64", "", wrap76(b64utf8(text || subject)),
        `--${mx}`, 'Content-Type: text/html; charset="UTF-8"', "Content-Transfer-Encoding: base64", "", wrap76(b64utf8(`<!DOCTYPE html><html><body>${html}</body></html>`)), `--${mx}--`, ""].join("\r\n");
     const t = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: env("GMAIL_CLIENT_ID"), client_secret: env("GMAIL_CLIENT_SECRET"), refresh_token: env("GMAIL_REFRESH_TOKEN_SEND"), grant_type: "refresh_token" }) });
