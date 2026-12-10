@@ -4408,10 +4408,10 @@ function dunningMail(x, toName){
 <tr><td style="padding:6px 14px 4px 0;border-top:1px solid #141414;font-weight:bold;">Toplam bakiyeniz</td><td style="padding:6px 0 4px;border-top:1px solid #141414;text-align:right;font-weight:bold;">${tl(x.totalTL)}</td></tr></table>
 <p style="font-size:13px;"><b>Ödeme yapabileceğiniz hesaplarımız</b> (hesap sahibi: ${e(c.legalName||c.name||'')})<br>${PROFORMA_BANKS.map(b=>e(b.bank)+' ('+e(b.cur)+'): <span style="font-family:monospace;">'+e(b.iban)+'</span>').join('<br>')}</p>
 <p style="font-size:12px;color:#555;">Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bildirilen bakiye ile kayıtlarınız arasında fark varsa lütfen bize bilgi veriniz.</p>
-<p>Saygılarımızla,<br><b>Muhasebe</b><br>${e(c.legalName||c.name||'')}${c.phone?'<br>'+e(c.phone):''}<br>muhasebe@godo.tr</p></div>`;
+<p>Saygılarımızla,<br><b>Muhasebe Sorumlusu</b><br>${e(c.legalName||c.name||'')}${c.phone?'<br>'+e(c.phone):''}<br>muhasebe@godo.tr</p></div>`;
   const text = [upperCompanyName(x.partyName||''), toName?'Sayın '+toName+',':'', '', intro.replace(/<[^>]+>/g,''), '', ...x.overdue.map(i=>`${i.docNo}  fatura ${formatDate(i.date)}  vade ${formatDate(i.due)}  ${daysBetween(i.due, today)} gün  ${i.cur} ${fmt(i.remaining)}`), '',
     'Vadesi geçen: '+tl(x.overdueTL), 'Vadesi gelmemiş: '+tl(x.notDueTL), ...(x.adv>0.005?['Mahsup bekleyen ödemeniz: −'+tl(x.adv)]:[]), 'Toplam bakiyeniz: '+tl(x.totalTL), '',
-    'Hesaplarımız ('+(c.legalName||c.name||'')+'):', ...PROFORMA_BANKS.map(b=>b.bank+' ('+b.cur+'): '+b.iban), '', 'Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bakiye farkı varsa lütfen bilgi veriniz.', '', 'Saygılarımızla,', 'Muhasebe', c.legalName||c.name||'', 'muhasebe@godo.tr'].join('\n');
+    'Hesaplarımız ('+(c.legalName||c.name||'')+'):', ...PROFORMA_BANKS.map(b=>b.bank+' ('+b.cur+'): '+b.iban), '', 'Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bakiye farkı varsa lütfen bilgi veriniz.', '', 'Saygılarımızla,', 'Muhasebe Sorumlusu', c.legalName||c.name||'', 'muhasebe@godo.tr'].join('\n');
   return { subject, html, text };
 }
 let dunningOpen = null;
