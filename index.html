@@ -4408,10 +4408,10 @@ function dunningMail(x, toName){
 <tr><td style="padding:6px 14px 4px 0;border-top:1px solid #141414;font-weight:bold;">Toplam bakiyeniz</td><td style="padding:6px 0 4px;border-top:1px solid #141414;text-align:right;font-weight:bold;">${tl(x.totalTL)}</td></tr></table>
 <p style="font-size:13px;"><b>Ödeme yapabileceğiniz hesaplarımız</b> (hesap sahibi: ${e(c.legalName||c.name||'')})<br>${PROFORMA_BANKS.map(b=>e(b.bank)+' ('+e(b.cur)+'): <span style="font-family:monospace;">'+e(b.iban)+'</span>').join('<br>')}</p>
 <p style="font-size:12px;color:#555;">Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bildirilen bakiye ile kayıtlarınız arasında fark varsa lütfen bize bilgi veriniz.</p>
-<p>Saygılarımızla,<br><b>${e(c.contactName||'Furkan Özbent')}</b><br>${e(c.legalName||c.name||'')}${c.phone?'<br>'+e(c.phone):''}${c.email?'<br>'+e(c.email):''}</p></div>`;
+<p>Saygılarımızla,<br><b>Muhasebe</b><br>${e(c.legalName||c.name||'')}${c.phone?'<br>'+e(c.phone):''}<br>muhasebe@godo.tr</p></div>`;
   const text = [upperCompanyName(x.partyName||''), toName?'Sayın '+toName+',':'', '', intro.replace(/<[^>]+>/g,''), '', ...x.overdue.map(i=>`${i.docNo}  fatura ${formatDate(i.date)}  vade ${formatDate(i.due)}  ${daysBetween(i.due, today)} gün  ${i.cur} ${fmt(i.remaining)}`), '',
     'Vadesi geçen: '+tl(x.overdueTL), 'Vadesi gelmemiş: '+tl(x.notDueTL), ...(x.adv>0.005?['Mahsup bekleyen ödemeniz: −'+tl(x.adv)]:[]), 'Toplam bakiyeniz: '+tl(x.totalTL), '',
-    'Hesaplarımız ('+(c.legalName||c.name||'')+'):', ...PROFORMA_BANKS.map(b=>b.bank+' ('+b.cur+'): '+b.iban), '', 'Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bakiye farkı varsa lütfen bilgi veriniz.', '', 'Saygılarımızla,', c.contactName||'Furkan Özbent', c.legalName||c.name||''].join('\n');
+    'Hesaplarımız ('+(c.legalName||c.name||'')+'):', ...PROFORMA_BANKS.map(b=>b.bank+' ('+b.cur+'): '+b.iban), '', 'Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bakiye farkı varsa lütfen bilgi veriniz.', '', 'Saygılarımızla,', 'Muhasebe', c.legalName||c.name||'', 'muhasebe@godo.tr'].join('\n');
   return { subject, html, text };
 }
 let dunningOpen = null;
@@ -4421,7 +4421,7 @@ function renderDunningPage(){
   return `
   <div class="panel" style="max-width:1160px;">
     <div class="subhead-row" style="margin-bottom:4px;"><h2 style="margin:0;">Alacak Hatırlatmaları</h2><div style="display:flex;gap:8px;align-items:center;">${financePills()}</div></div>
-    <p class="hint">Vadesi geçen faturası olan müşteriler gecikmenin 1., 7. ve 15. gününde buraya düşer. Kontrol edip onayladığında mail ${escapeHtml((company&&company.email)||'furkan.ozbent@godo.tr')} adresinden siparişteki ilgili kişiye gider. Aynı faturaya aynı aşama için ikinci kez mail gitmez.</p>
+    <p class="hint">Vadesi geçen faturası olan müşteriler gecikmenin 1., 7. ve 15. gününde buraya düşer. Kontrol edip onayladığında mail muhasebe@godo.tr adresinden siparişteki ilgili kişiye gider; furkan.ozbent@godo.tr CC'de olur. Aynı faturaya aynı aşama için ikinci kez mail gitmez.</p>
     ${Q.length ? Q.map(x=>{ const open = dunningOpen===x.key, m = dunningMail(x, x.to.name);
       return `<div class="edoc-task" style="border:1px solid var(--hairline-strong);border-radius:4px;padding:12px 14px;margin:10px 0;">
         <div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap;">
@@ -4450,7 +4450,7 @@ function attachDunningHandlers(){
   document.querySelectorAll('[data-dn-view]').forEach(el=>{ el.onclick = ()=>{ dunningOpen = dunningOpen===el.dataset.dnView ? null : el.dataset.dnView; render(); }; });
   document.querySelectorAll('[data-dn-skip]').forEach(el=>{ el.onclick = async ()=>{ const x = find(el.dataset.dnSkip); if(!x) return; if(!confirm(upperCompanyName(x.partyName)+' için bu aşama atlansın mı? (Sonraki aşamada tekrar düşer)')) return; await log(x, { skipped:true }); render(); }; });
   document.querySelectorAll('[data-dn-mailto]').forEach(el=>{ el.onclick = async ()=>{ const x = find(el.dataset.dnMailto); if(!x) return; const to = toOf(x.key), m = dunningMail(x, x.to.name);
-    window.location.href = 'mailto:'+encodeURIComponent(to)+'?subject='+encodeURIComponent(m.subject)+'&body='+encodeURIComponent(m.text);
+    window.location.href = 'mailto:'+encodeURIComponent(to)+'?cc='+encodeURIComponent('furkan.ozbent@godo.tr')+'&subject='+encodeURIComponent(m.subject)+'&body='+encodeURIComponent(m.text);
     if(confirm('Maili mail uygulamasından gönderdin mi? "Tamam" dersen gönderildi olarak işaretlenir.')){ await log(x, { to, via:'mailto' }); render(); } }; });
   document.querySelectorAll('[data-dn-send]').forEach(el=>{ el.onclick = async ()=>{
     const x = find(el.dataset.dnSend); if(!x) return; const to = toOf(x.key);

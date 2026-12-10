@@ -2,6 +2,9 @@ import { createClient } from "npm:@supabase/supabase-js@2.45.4";
 // Alacak hatırlatma maili: oturum açmış (aal2) kullanıcının onayladığı maili GMAIL_SENDER adresinden gönderir.
 const env = (k: string) => (Deno.env.get(k) || "").trim();
 const SENDER = env("GMAIL_SENDER");
+// Hatırlatmalar muhasebe adresinden gider (Gmail'de "Farklı adresten gönder" takma adı olmalı), yetkili kişi CC'de.
+const FROM = env("DUNNING_FROM") || "muhasebe@godo.tr";
+const CC = env("DUNNING_CC") || "furkan.ozbent@godo.tr";
 const ORIGINS = new Set(["https://kaurkai.github.io", "https://godo.tr", "https://www.godo.tr"]);
 const cors = (o: string) => ({ ...(ORIGINS.has(o) ? { "Access-Control-Allow-Origin": o } : {}), "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type", "Access-Control-Allow-Methods": "POST, OPTIONS", Vary: "Origin", "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
 const json = (b: unknown, o: string, s = 200) => new Response(JSON.stringify(b), { status: s, headers: cors(o) });
@@ -33,7 +36,7 @@ Deno.serve(async (req) => {
     if (!EMAIL.test(to)) return json({ ok: false, error: "Alıcı e-posta adresi geçersiz." }, o, 400);
     if (!subject || !html || html.length > 200000 || text.length > 50000) return json({ ok: false, error: "Mail içeriği geçersiz." }, o, 400);
     const mx = "mx_" + crypto.randomUUID().replace(/-/g, "");
-    const raw = [`From: ${hdr("Godo Endüstriyel Otomasyon")} <${SENDER}>`, `To: ${to}`, `Bcc: ${SENDER}`, `Reply-To: ${SENDER}`, `Subject: ${hdr(subject)}`, `Message-ID: <${crypto.randomUUID()}@godo.tr>`, "MIME-Version: 1.0", `Content-Type: multipart/alternative; boundary="${mx}"`].join("\r\n") + "\r\n\r\n" +
+    const raw = [`From: ${hdr("Godo Endüstriyel Otomasyon Muhasebe")} <${FROM}>`, `To: ${to}`, ...(CC && CC.toLowerCase() !== to.toLowerCase() ? [`Cc: ${CC}`] : []), `Reply-To: ${FROM}`, `Subject: ${hdr(subject)}`, `Message-ID: <${crypto.randomUUID()}@godo.tr>`, "MIME-Version: 1.0", `Content-Type: multipart/alternative; boundary="${mx}"`].join("\r\n") + "\r\n\r\n" +
       [`--${mx}`, 'Content-Type: text/plain; charset="UTF-8"', "Content-Transfer-Encoding: base64", "", wrap76(b64utf8(text || subject)),
        `--${mx}`, 'Content-Type: text/html; charset="UTF-8"', "Content-Transfer-Encoding: base64", "", wrap76(b64utf8(`<!DOCTYPE html><html><body>${html}</body></html>`)), `--${mx}--`, ""].join("\r\n");
     const t = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: env("GMAIL_CLIENT_ID"), client_secret: env("GMAIL_CLIENT_SECRET"), refresh_token: env("GMAIL_REFRESH_TOKEN_SEND"), grant_type: "refresh_token" }) });
@@ -42,6 +45,6 @@ Deno.serve(async (req) => {
     const r = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", { method: "POST", headers: { Authorization: "Bearer " + tj.access_token, "Content-Type": "application/json" }, body: JSON.stringify({ raw: b64url(raw) }) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) return json({ ok: false, error: "Gmail gönderim hatası: " + (j.error?.message || r.status) }, o, 502);
-    return json({ ok: true, id: String(j.id || "") }, o);
+    return json({ ok: true, id: String(j.id || ""), from: FROM, cc: CC }, o);
   } catch (e) { return json({ ok: false, error: e instanceof Error ? e.message : "Sunucu hatası." }, o, 500); }
 });
