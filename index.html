@@ -4435,7 +4435,7 @@ function dunningMail(x, toName){
   <p style="${F}font-size:17px;line-height:25px;color:${LT};margin:0;">Saygılarımızla,<br><b style="color:${W};">${e(c.legalName||c.name||'')}</b></p>
 </td></tr>
 <tr><td style="padding:16px 30px;border-top:1px solid ${LINE};"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="${D}font-size:8.5px;letter-spacing:2.4px;color:${MID};">GODO INDUSTRIAL AUTOMATION</td><td align="right" style="${D}font-size:8.5px;letter-spacing:2px;"><a href="https://godo.tr" style="color:${W};text-decoration:none;">GODO.TR</a></td></tr></table></td></tr>
-<tr><td style="padding:14px 30px 18px;border-top:1px solid ${LINE};" align="center"><div style="${D}font-size:8px;letter-spacing:2.2px;line-height:18px;color:${MID};">${BRANDS.map((b,i)=>`<span style="white-space:nowrap;">${i?'&nbsp;·&nbsp; ':''}${b}</span>`).join(' ')}</div></td></tr>
+<tr><td style="padding:14px 30px 18px;border-top:1px solid ${LINE};" align="center"><div style="${D}font-size:8px;letter-spacing:2.2px;line-height:18px;color:${MID};">${[BRANDS.slice(0,5), BRANDS.slice(5)].map(r=>r.join(' &nbsp;·&nbsp; ')).join('<br>')}</div></td></tr>
 </table></td></tr></table>`;
   const text = [upperCompanyName(x.partyName||''), toName?'Sayın '+toName+',':'', '', intro.replace(/<[^>]+>/g,''), '', ...x.overdue.map(i=>`${i.docNo}  fatura ${formatDate(i.date)}  vade ${formatDate(i.due)}  ${daysBetween(i.due, today)} gün  ${i.cur} ${fmt(i.remaining)}`), '',
     'Vadesi geçen: '+tl(x.overdueTL), 'Vadesi gelmemiş: '+tl(x.notDueTL), ...(x.adv>0.005?['Mahsup bekleyen ödemeniz: −'+tl(x.adv)]:[]), 'Toplam bakiyeniz: '+tl(x.totalTL), '',
