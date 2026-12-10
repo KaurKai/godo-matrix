@@ -1996,7 +1996,7 @@ const normCode = s => String(s||'').toLocaleUpperCase('tr-TR').replace(/[\s\-_.\
 function intakeAiLines(item){
   const ai=item&&item.ai; if(!ai||!Array.isArray(ai.items)||!ai.items.length) return null;
   const byCode=new Map(); products.forEach(p=>{ const k=normCode(p.code); if(k&&!byCode.has(k)) byCode.set(k,p); });
-  return ai.items.map(x=>{ const p=byCode.get(normCode(x.code)); const qty=Number(x.qty)>0?Number(x.qty):1;
+  return ai.items.map(x=>{ const p=byCode.get(normCode(x.code)); const qty=Number(x.qty)>0?Number(x.qty):'';
     return p?{ product:p, qty, matched:true, src:x }:{ product:null, qty, matched:false, src:x }; });
 }
 function intakeAiBlock(m){
@@ -2023,27 +2023,29 @@ function renderGmailIntake(){
     ${gmailIntake.some(m=>!intakeRejected(m))?gmailIntake.map((m,i)=>{
       if(intakeRejected(m)) return '';
       const matches=quoteRequestFromEmail(m), hasQuote=!!m.quoteId||quotesIndex.some(q=>q.sourceMessageId===m.messageId);
+      const priorQuote=m.ai?.category==='followup'&&m.threadId&&quotesIndex.filter(q=>q.sourceThreadId===m.threadId&&q.sourceMessageId!==m.messageId).sort((a,b)=>String(b.date||'').localeCompare(String(a.date||''))||Number(b.version||1)-Number(a.version||1))[0];
       const label=m.status==='ignored'?'Göz ardı edildi':m.status==='draft-created'?'Yanıt taslağı hazır':m.status==='draft-pending'?'PDF ve yanıt taslağı hazırlanıyor':hasQuote?'Teklif açıldı':'Yeni talep';
       return `<article style="border:1px solid var(--hairline);border-radius:6px;padding:14px 16px;margin-top:12px;">
         <div style="display:flex;justify-content:space-between;gap:16px;align-items:flex-start;"><div style="min-width:0;flex:1;">
           <div style="font-size:13px;font-weight:700;">${escapeHtml(m.subject||'(Konu yok)')}</div>
           <div class="dqr-meta" style="margin-top:5px;">${escapeHtml(m.from||m.fromEmail||'')} · ${escapeHtml(formatGmailIntakeDate(m.date))} · ${escapeHtml(label)}</div>
           <p style="font-size:12px;white-space:pre-wrap;line-height:1.55;margin:12px 0 6px;max-height:180px;overflow:auto;">${escapeHtml(m.text||'')}</p>
-          ${m.attachments&&m.attachments.length?`<div class="dqr-meta">Ekler: ${m.attachments.map(escapeHtml).join(', ')}${m.ai?' · Ajan ekleri okudu.':' · E-posta eki içeriği otomatik okunmadı.'}</div>`:''}
+          ${m.attachments&&m.attachments.length?`<div class="dqr-meta">Ekler: ${m.attachments.map(escapeHtml).join(', ')}${m.ai?.model?'': ' · E-posta eki içeriği otomatik okunmadı.'}</div>`:''}
           ${intakeAiBlock(m)}
           <div class="dqr-meta" style="margin-top:8px;${m.ai?'display:none;':''}">${matches.length?`Ürün kodu eşleşmesi: ${matches.map(x=>escapeHtml(x.product.code)+(x.quantityFound?' × '+fmtQty(x.qty):' (adet belirtilmemiş)')).join(', ')}`:'Ürün kodu eşleşmedi; ürün ve fiyatı teklif içinde seçilmeli.'}</div>
           ${m.error?`<div class="dqr-meta" style="color:var(--danger);margin-top:6px;">Taslak hatası: ${escapeHtml(m.error)}</div>`:''}
         </div><div style="display:flex;gap:6px;flex-direction:column;min-width:132px;">
           ${hasQuote?`<button class="btn btn-ghost" data-intake-open-quote="${escapeAttr(m.quoteId||m.messageId||'')}">Teklifi Aç</button>${!['draft-created','draft-pending'].includes(m.status)?`<button class="btn btn-primary" data-intake-mail="${i}">Gmail Taslağı Hazırla</button>`:''}`:m.status==='new'?`<button class="btn btn-primary" data-intake-create="${i}">Teklif Taslağı Aç</button><button class="btn btn-ghost" data-intake-ignore="${i}">Talep Değil</button>`:''}
+          ${priorQuote&&!hasQuote?`<button class="btn btn-ghost" data-intake-open-quote="${escapeAttr(priorQuote.id)}">Önceki Teklifi Aç</button>`:''}
           ${m.gmailUrl?`<a class="btn btn-ghost" style="text-align:center;" href="${escapeAttr(m.gmailUrl)}" target="_blank" rel="noopener">Gmail’de Aç</a>`:''}
           ${m.status==='draft-created'?`<a class="btn btn-ghost" style="text-align:center;" href="${escapeAttr(m.draftUrl||'https://mail.google.com/mail/u/0/#drafts')}" target="_blank" rel="noopener">Yanıt Taslağını Aç</a>`:''}
         </div></div></article>`;
     }).join(''):'<p class="hint" style="margin-top:24px;">Henüz tespit edilmiş teklif talebi yok.</p>'}
     ${(()=>{ const rej=gmailIntake.map((m,i)=>[m,i]).filter(([m])=>intakeRejected(m)); if(!rej.length) return '';
-      return `<details style="margin-top:22px;"><summary style="cursor:pointer;font-size:13px;font-weight:700;">Elenenler (${rej.length}) · ajan talep değil dedi</summary>
+      return `<details style="margin-top:22px;"><summary style="cursor:pointer;font-size:13px;font-weight:700;">Elenenler (${rej.length})</summary>
       ${rej.map(([m,i])=>`<div style="display:flex;justify-content:space-between;gap:12px;align-items:center;border-bottom:1px solid var(--hairline);padding:9px 0;">
         <div style="min-width:0;"><div style="font-size:12px;font-weight:600;">${escapeHtml(m.subject||'(Konu yok)')}</div>
-        <div class="dqr-meta">${escapeHtml(m.from||m.fromEmail||'')} · ${escapeHtml(INTAKE_CAT[m.ai.category]||'')} · ${escapeHtml(m.ai.reason||'')}</div></div>
+        <div class="dqr-meta">${escapeHtml(m.from||m.fromEmail||'')} · ${escapeHtml(INTAKE_CAT[m.ai.category]||'')} · ${escapeHtml(m.ai.reason||'')} · ${m.ai.source==='rule'?'Otomatik kural':'Ajan analizi'}</div></div>
         <div style="display:flex;gap:6px;flex-shrink:0;">${m.gmailUrl?`<a class="btn btn-ghost" href="${escapeAttr(m.gmailUrl)}" target="_blank" rel="noopener">Gmail’de Aç</a>`:''}<button class="btn btn-ghost" data-intake-restore="${i}">Talep Olarak Al</button></div></div>`).join('')}</details>`; })()}
   </div>`;
 }
@@ -2062,7 +2064,6 @@ async function refreshGmailIntake(){
     if(error) throw error;
     if(!data||!data.ok) throw new Error(data&&data.error||'Gmail kontrolü tamamlanamadı.');
     gmailIntake=data.items||[]; gmailIntakeCheckedAt=data.checkedAt||new Date().toISOString();
-    await saveGmailIntake();
     await autoCreateClearQuotes();
     return true;
   }catch(e){ gmailIntakeError=e.message||String(e); return false; }
@@ -2082,7 +2083,7 @@ function customerForEmail(email){
   return found.length===1?found[0]:null;
 }
 function canAutoCreateQuote(item){
-  if(!item||item.status!=='new'||intakeRejected(item)||(item.attachments||[]).length||!customerForEmail(item.fromEmail)) return false;
+  if(!item||item.status!=='new'||item.ai?.is_request!==true||item.ai.override||item.ai.category==='followup'||(item.attachments||[]).length||!customerForEmail(item.fromEmail)) return false;
   const matches=quoteRequestFromEmail(item);
   if(!matches.length||matches.length>100||matches.some(m=>!m.quantityFound||!(parseFloat(m.qty)>0)||!(lineUnitPrice({useCalc:true,listPrice:m.product.listPrice,discount:m.product.discount})>0))) return false;
   const codes=matches.map(m=>String(m.product.code||'').toLocaleLowerCase('tr-TR'));
