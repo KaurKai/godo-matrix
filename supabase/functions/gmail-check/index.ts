@@ -12,7 +12,7 @@ const MAX_BODY_CHARS = 6000;
 // Gmail kota tasarrufu: her çalışmada yalnızca değişen konuşmaları oku, uygulamadan gelen çağrıları 10 dakikada bir tara.
 const MAX_THREADS_PER_RUN = 12;
 const APP_MIN_INTERVAL_MS = 10 * 60 * 1000;
-// Talep ajanı (Claude): ANTHROPIC_API_KEY yoksa adım atlanır, tarama eskisi gibi çalışır.
+// Kurallı ayıklama her taramada çalışır. Claude analizi için ANTHROPIC_API_KEY gerekir.
 const AI_KEY = env("ANTHROPIC_API_KEY");
 const AI_MODEL = env("ANTHROPIC_MODEL") || "claude-haiku-5-5";
 const AI_PER_RUN = 4;
@@ -116,7 +116,7 @@ async function scanInbox(token: string, seen: Record<string, string>) {
       if (m.payload) readParts(m.payload, parts);
       const body = (parts.plain.join("\n") || parts.html.map(htmlText).join("\n") || String(m.snippet || "")).slice(0, MAX_BODY_CHARS);
       return { id: m.id, date: Number(m.internalDate || 0), from: cleanHeader(h.from), fromEmail: emailOf(h.from || ""),
-        to: cleanHeader(h.to), subject: cleanHeader(h.subject), messageId: cleanHeader(h["message-id"]), body,
+        mailingList: Boolean(h["list-unsubscribe"] || h["list-id"]), to: cleanHeader(h.to), subject: cleanHeader(h.subject), messageId: cleanHeader(h["message-id"]), body,
         files: [...new Set(parts.files)].slice(0, 20) };
     }).sort((a: { date: number }, b: { date: number }) => a.date - b.date);
     const latest = mapped[mapped.length - 1];
@@ -125,11 +125,61 @@ async function scanInbox(token: string, seen: Record<string, string>) {
     if (!request || !isQuoteRequest(request.subject, request.body)) continue;
     found.push({ id: request.messageId, threadId, messageId: request.messageId, from: request.from, fromEmail: request.fromEmail,
       subject: request.subject, date: new Date(request.date || Date.now()).toISOString(), text: request.body,
-      attachments: request.files, gmailUrl: "https://mail.google.com/mail/u/0/#all/" + encodeURIComponent(threadId),
+      attachments: request.files, mailingList: request.mailingList, gmailUrl: "https://mail.google.com/mail/u/0/#all/" + encodeURIComponent(threadId),
       isQuoteRequest: true, status: "new" });
   }
   return { found, seen: nextSeen, pending: listed.filter((t) => t.id && nextSeen[t.id] !== String(t.historyId || "")).length };
 }
+type IntakeItem = Record<string, unknown>;
+
+function rejectionByRule(item: IntakeItem, supplierEmails: Set<string>) {
+  const sender = String(item.fromEmail || "").toLowerCase();
+  const subject = String(item.subject || "").normalize("NFKC").toLocaleLowerCase("tr-TR");
+  const current = String(item.text || "").split(/^(?:>|-{2,}\s*(?:original message|iletilen mesaj)|on .+ wrote:|kimden:|from:)/im, 1)[0]
+    .normalize("NFKC").toLocaleLowerCase("tr-TR");
+  const reject = (category: string, reason: string) => ({ is_request: false, category, reason, source: "rule" });
+  if (/^(?:no[._-]?reply|do[._-]?not[._-]?reply|mailer-daemon|postmaster)(?:[+._-][^@]*)?@/.test(sender) ||
+      /@(?:accounts\.google\.com|workspace\.google\.com|accountprotection\.microsoft\.com)$/.test(sender))
+    return reject("notification", "Gönderen adresi otomatik sistem bildirimine ait.");
+  if (item.mailingList && /\b(?:bülten|newsletter|kampanya|campaign|unsubscribe|abonelikten çık)\b/i.test(subject + "\n" + current))
+    return reject("marketing", "Posta listesi üstbilgisi ve bülten veya kampanya ibaresi var.");
+  if (/\b(?:rfq|please (?:quote|provide (?:a |your )?quote)|request for quotation|quote request|teklif talebi|fiyat talebi|(?:fiyat|teklif)(?:ınızı|inizi)?\s+(?:verebilir|gönderebilir|iletebilir|alabilir)|teklifinizi rica|fiyatınızı rica)\b/iu.test(subject + "\n" + current))
+    return null;
+  if (/^(?:e[- ]?fatura|e[- ]?arşiv fatura(?:sı)?|fatura(?:nız)?|ekstre|hesap ekstresi|invoice|account statement|ödeme dekontu)(?:[\s:#\-–]|$)/iu.test(subject))
+    return reject("invoice_payment", "Konu satırı fatura, ekstre veya ödeme bildirimiyle başlıyor.");
+  if (supplierEmails.has(sender) &&
+      /\b(?:teklifimiz|fiyat teklifimiz|fiyat listemiz|our (?:quote|quotation|price list))\b/iu.test(subject + "\n" + current))
+    return reject("supplier_offer", "Kayıtlı tedarikçi kendi teklifini veya fiyat listesini gönderdi.");
+  return null;
+}
+
+async function supplierContacts(admin: ReturnType<typeof createClient>, userId: string) {
+  const { data, error } = await admin.from("kv_store").select("value").eq("user_id", userId).eq("key", "godo:suppliers").maybeSingle();
+  if (error) throw new Error("Matrix tedarikçi kayıtları okunamadı.");
+  const suppliers = JSON.parse(data?.value || "[]");
+  const emails = new Set<string>();
+  for (const supplier of Array.isArray(suppliers) ? suppliers : []) {
+    for (const contact of Array.isArray(supplier?.contacts) ? supplier.contacts : []) {
+      const email = String(contact?.email || "").trim().toLowerCase();
+      if (email) emails.add(email);
+    }
+  }
+  return emails;
+}
+
+function applyRejectionRules(items: IntakeItem[], supplierEmails: Set<string>) {
+  let rejected = 0;
+  for (const item of items) {
+    if (item.status !== "new" || item.quoteId || item.ai) continue;
+    const result = rejectionByRule(item, supplierEmails);
+    if (!result) continue;
+    item.ai = result;
+    delete item.aiError;
+    rejected++;
+  }
+  return rejected;
+}
+
 // ---------- Talep ajanı ----------
 const AI_TOOL = {
   name: "record_analysis",
@@ -232,7 +282,7 @@ function mergeIntake(previous: Record<string, unknown>[], incoming: Record<strin
     const id = String(fresh.messageId || fresh.id);
     const old = byMessage.get(id);
     byMessage.set(id, old ? { ...fresh, ...old, text: fresh.text, subject: fresh.subject, from: fresh.from, fromEmail: fresh.fromEmail,
-      messageId: fresh.messageId, date: fresh.date, attachments: fresh.attachments } : fresh);
+      messageId: fresh.messageId, date: fresh.date, attachments: fresh.attachments, mailingList: fresh.mailingList } : fresh);
   }
   const cutoff = Date.now() - KEEP_DAYS * 86400000;
   return [...byMessage.values()].filter((item) => Date.parse(String(item.date || "")) >= cutoff)
@@ -285,10 +335,11 @@ Deno.serve(async (req: Request) => {
     const token = await googleAccessToken();
     const scan = await scanInbox(token, (stored.seen || {}) as Record<string, string>);
     const items = mergeIntake(previous, scan.found);
+    const rejectedByRules = applyRejectionRules(items, await supplierContacts(admin, identity.userId));
     await saveIntake(admin, identity.userId, items, scan.seen);
     const analyzed = await runAgent(token, items);
     if (analyzed || items.some((i) => i.aiError)) await saveIntake(admin, identity.userId, items, scan.seen);
-    return reply({ ok: true, checkedAt: new Date().toISOString(), found: scan.found.length, pending: scan.pending, analyzed, agent: !!AI_KEY, items }, 200, origin);
+    return reply({ ok: true, checkedAt: new Date().toISOString(), found: scan.found.length, pending: scan.pending, rejectedByRules, analyzed, agent: !!AI_KEY, items }, 200, origin);
   } catch (error) {
     return reply({ ok: false, error: error instanceof Error ? error.message : "Gmail kontrolü başarısız." }, 400, origin);
   }
