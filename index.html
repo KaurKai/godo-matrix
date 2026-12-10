@@ -4397,39 +4397,45 @@ function dunningMail(x, toName){
     d7:`${formatDate(today)} tarihi itibarıyla vadesi geçen <b>${tl(x.overdueTL)}</b> tutarındaki ödemeniz henüz tarafımıza ulaşmamıştır. Ödemenizi en kısa sürede yapmanızı ya da ödeme tarihini bildirmenizi rica ederiz.`,
     d15:`${sentBefore?'Daha önce bilgilendirdiğimiz, vadesi geçen':'Vadesi geçen'} <b>${tl(x.overdueTL)}</b> tutarındaki ödemeniz ${formatDate(today)} itibarıyla hâlâ açık görünmektedir. Vadesinde yapılmayan ödemelere yasal gecikme faizi uygulanacağını hatırlatır, ödemenizi en kısa sürede yapmanızı rica ederiz.` }[x.stage.key];
   const subject = `Vadesi geçen ödemeniz hakkında — ${upperCompanyName(x.partyName||'')}`;
-  const F = "font-family:Arial,Helvetica,sans-serif;", M = "font-family:Consolas,'Courier New',monospace;";
+  // godo.tr kurumsal kimliği: --bg-black #08090a, --bg-anthracite #121519, --text-white/#e2e8f0/#b8b8b8, display: GODO Tech TR / Orbitron, metin: Rajdhani
+  const D = "font-family:'GODO Tech TR',Orbitron,'Arial Black',Arial,sans-serif;", F = "font-family:Rajdhani,'Segoe UI',Arial,Helvetica,sans-serif;", M = "font-family:Orbitron,Consolas,'Courier New',monospace;";
+  const BG = '#08090a', AN = '#121519', CARD = '#161a1f', LINE = '#2c3036', W = '#ffffff', LT = '#e2e8f0', MID = '#b8b8b8';
   const stageLbl = { d1:'ÖDEME BİLDİRİMİ', d7:'ÖDEME HATIRLATMASI', d15:'İKİNCİ HATIRLATMA' }[x.stage.key];
-  const row = (i, k)=>`<tr><td style="${M}font-size:13px;color:#141414;padding:11px 10px;border-bottom:1px solid #E7E6E1;${k%2?'background:#FAFAF8;':''}">${e(i.docNo||'')}</td><td style="${F}font-size:13px;color:#454540;padding:11px 10px;border-bottom:1px solid #E7E6E1;${k%2?'background:#FAFAF8;':''}">${formatDate(i.date)}</td><td style="${F}font-size:13px;color:#454540;padding:11px 10px;border-bottom:1px solid #E7E6E1;${k%2?'background:#FAFAF8;':''}">${formatDate(i.due)}</td><td align="right" style="${F}font-size:13px;color:#8A2E22;font-weight:bold;padding:11px 10px;border-bottom:1px solid #E7E6E1;white-space:nowrap;${k%2?'background:#FAFAF8;':''}">${daysBetween(i.due, today)} gün</td><td align="right" style="${M}font-size:13px;color:#141414;font-weight:bold;padding:11px 10px;border-bottom:1px solid #E7E6E1;white-space:nowrap;${k%2?'background:#FAFAF8;':''}">${i.cur} ${fmt(i.remaining)}</td></tr>`;
-  const th = (t, r)=>`<td ${r?'align="right"':''} style="${F}font-size:10px;letter-spacing:1px;color:#77766F;font-weight:bold;padding:0 10px 8px;border-bottom:2px solid #141414;">${t}</td>`;
-  const kpi = (lbl, val, red, dark)=>`<td width="33%" valign="top" style="padding:0 4px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${dark?'#141414':'#F4F4F2'};border-radius:3px;"><tr><td style="padding:14px 14px 12px;"><div style="${F}font-size:10px;letter-spacing:1px;color:${dark?'#CFCEC7':'#77766F'};font-weight:bold;">${lbl}</div><div style="${M}font-size:17px;font-weight:bold;color:${red?'#8A2E22':dark?'#FFFFFF':'#141414'};margin-top:6px;white-space:nowrap;">${val}</div></td></tr></table></td>`;
+  const lbl = t=>`<div style="${D}font-size:9px;letter-spacing:2.5px;color:${MID};">${t}</div>`;
+  const row = i=>`<tr><td style="${M}font-size:12px;letter-spacing:.5px;color:${W};padding:12px 10px;border-bottom:1px solid ${LINE};">${e(i.docNo||'')}</td><td style="${F}font-size:15px;color:${LT};padding:12px 10px;border-bottom:1px solid ${LINE};">${formatDate(i.date)}</td><td style="${F}font-size:15px;color:${LT};padding:12px 10px;border-bottom:1px solid ${LINE};">${formatDate(i.due)}</td><td align="right" style="${F}font-size:15px;font-weight:700;color:${W};padding:12px 10px;border-bottom:1px solid ${LINE};white-space:nowrap;">${daysBetween(i.due, today)} GÜN</td><td align="right" style="${M}font-size:12px;font-weight:700;color:${W};padding:12px 10px;border-bottom:1px solid ${LINE};white-space:nowrap;">${i.cur} ${fmt(i.remaining)}</td></tr>`;
+  const th = (t, r)=>`<td ${r?'align="right"':''} style="${D}font-size:8.5px;letter-spacing:2px;color:${MID};padding:0 10px 9px;border-bottom:1px solid ${MID};">${t}</td>`;
+  const kpi = (l, val, hi)=>`<td width="33%" valign="top" style="padding:0 4px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="${hi?W:CARD}" style="background:${hi?W:CARD};border:1px solid ${hi?W:LINE};"><tr><td style="padding:14px 14px 13px;"><div style="${D}font-size:8.5px;letter-spacing:2px;color:${hi?'#475569':MID};">${l}</div><div style="${M}font-size:15px;font-weight:700;color:${hi?BG:W};margin-top:8px;white-space:nowrap;">${val}</div></td></tr></table></td>`;
   const pre = `${upperCompanyName(x.partyName||'')}: vadesi geçen ${tl(x.overdueTL)} ödeme bilgisi`;
-  const html = `<div style="display:none;max-height:0;overflow:hidden;opacity:0;">${e(pre)}</div>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F4F4F2;"><tr><td align="center" style="padding:28px 12px;">
-<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:600px;max-width:100%;background:#FFFFFF;border:1px solid #DEDDD7;">
-<tr><td style="background:#141414;padding:22px 28px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
-  <td valign="middle"><div style="font-family:Orbitron,'Arial Black',Arial,sans-serif;font-size:24px;font-weight:800;letter-spacing:5px;color:#F4F4F2;line-height:1;">GODO</div><div style="${F}font-size:8px;letter-spacing:2px;color:#8B8A82;margin-top:6px;">${e(c.tagline||'GLOBAL OPTIMIZATION | DIGITAL OPERATION')}</div></td>
-  <td valign="middle" align="right"><div style="${F}font-size:10px;letter-spacing:2px;color:#CFCEC7;font-weight:bold;">${stageLbl}</div><div style="${M}font-size:11px;color:#8B8A82;margin-top:5px;">${formatDate(today)}</div></td>
+  const BRANDS = ['SIEMENS','PHOENIX CONTACT','WITTENSTEIN','BONFIGLIOLI','FESTO','SICK','BİRTAŞ','LAPP','EAE'];
+  const html = `<style>@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Rajdhani:wght@500;600;700&display=swap');</style>
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;">${e(pre)}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="${BG}" style="background:${BG};"><tr><td align="center" style="padding:28px 12px;">
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" bgcolor="${AN}" style="width:600px;max-width:100%;background:${AN};border:1px solid ${LINE};">
+<tr><td style="padding:26px 30px 22px;border-bottom:1px solid ${LINE};"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
+  <td valign="middle"><div style="${D}font-size:21px;font-weight:900;letter-spacing:2.5px;color:${W};line-height:1;">GODO<span style="${D}font-size:9px;font-weight:500;letter-spacing:3.5px;color:${MID};margin-left:10px;">INDUSTRIAL AUTOMATION</span></div><div style="${D}font-size:7.5px;letter-spacing:2.4px;color:${MID};margin-top:8px;">${e(c.tagline||'GLOBAL OPTIMIZATION | DIGITAL OPERATION')}</div></td>
+  <td valign="middle" align="right"><div style="${D}font-size:9px;letter-spacing:2.5px;color:${W};">${stageLbl}</div><div style="${M}font-size:10px;letter-spacing:1px;color:${MID};margin-top:6px;">${formatDate(today)}</div></td>
 </tr></table></td></tr>
-<tr><td style="height:3px;background:#8A2E22;line-height:3px;font-size:0;">&nbsp;</td></tr>
-<tr><td style="padding:28px 28px 8px;">
-  <div style="${F}font-size:11px;letter-spacing:1px;color:#77766F;font-weight:bold;">SAYIN</div>
-  <div style="${F}font-size:16px;color:#141414;font-weight:bold;margin-top:4px;">${e(upperCompanyName(x.partyName||''))}</div>
-  ${toName?`<div style="${F}font-size:14px;color:#454540;margin-top:2px;">${e(toName)}</div>`:''}
-  <p style="${F}font-size:14px;line-height:22px;color:#141414;margin:18px 0 0;">${intro}</p>
+<tr><td style="padding:28px 30px 6px;">
+  ${lbl('SAYIN')}
+  <div style="${F}font-size:20px;font-weight:700;color:${W};margin-top:6px;letter-spacing:.3px;">${e(upperCompanyName(x.partyName||''))}</div>
+  ${toName?`<div style="${F}font-size:16px;color:${MID};margin-top:2px;">${e(toName)}</div>`:''}
+  <p style="${F}font-size:17px;line-height:26px;color:${LT};margin:18px 0 0;">${intro.replace(/<b>/g,`<b style="color:${W};">`)}</p>
 </td></tr>
-<tr><td style="padding:20px 24px 4px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>${kpi('VADESİ GEÇEN', tl(x.overdueTL), true, false)}${kpi('VADESİ GELMEMİŞ', tl(x.notDueTL), false, false)}${kpi('TOPLAM BAKİYE', tl(x.totalTL), false, true)}</tr></table>
-  ${x.adv>0.005?`<div style="${F}font-size:12px;color:#77766F;padding:8px 4px 0;">Toplam bakiyeden faturaya bağlanmamış ${tl(x.adv)} ödemeniz düşülmüştür.</div>`:''}</td></tr>
-<tr><td style="padding:24px 28px 6px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>${th('FATURA NO')}${th('FATURA TARİHİ')}${th('VADE')}${th('GECİKME',1)}${th('KALAN',1)}</tr>${x.overdue.map(row).join('')}</table></td></tr>
-<tr><td style="padding:22px 28px 6px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F4F4F2;border-left:3px solid #141414;"><tr><td style="padding:14px 16px;">
-  <div style="${F}font-size:10px;letter-spacing:1px;color:#77766F;font-weight:bold;margin-bottom:8px;">ÖDEME YAPABİLECEĞİNİZ HESAPLARIMIZ</div>
-  ${PROFORMA_BANKS.map(b=>`<div style="${F}font-size:13px;color:#141414;line-height:22px;"><b>${e(b.bank)}</b> <span style="color:#77766F;">(${e(b.cur)})</span>&nbsp;&nbsp;<span style="${M}">${e(b.iban)}</span></div>`).join('')}
-  <div style="${F}font-size:11px;color:#77766F;margin-top:6px;">Hesap sahibi: ${e(c.legalName||c.name||'')}</div>
+<tr><td style="padding:22px 26px 4px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>${kpi('VADESİ GEÇEN', tl(x.overdueTL), true)}${kpi('VADESİ GELMEMİŞ', tl(x.notDueTL), false)}${kpi('TOPLAM BAKİYE', tl(x.totalTL), false)}</tr></table>
+  ${x.adv>0.005?`<div style="${F}font-size:14px;color:${MID};padding:9px 4px 0;">Toplam bakiyeden faturaya bağlanmamış ${tl(x.adv)} ödemeniz düşülmüştür.</div>`:''}</td></tr>
+<tr><td style="padding:26px 30px 6px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>${th('FATURA NO')}${th('FATURA TARİHİ')}${th('VADE')}${th('GECİKME',1)}${th('KALAN',1)}</tr>${x.overdue.map(row).join('')}</table></td></tr>
+<tr><td style="padding:24px 30px 6px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="${CARD}" style="background:${CARD};border:1px solid ${LINE};"><tr><td style="padding:16px 18px;">
+  ${lbl('ÖDEME YAPABİLECEĞİNİZ HESAPLARIMIZ')}
+  <div style="height:8px;line-height:8px;font-size:0;">&nbsp;</div>
+  ${PROFORMA_BANKS.map(b=>`<div style="${F}font-size:16px;color:${W};line-height:26px;"><b>${e(b.bank)}</b> <span style="color:${MID};">${e(b.cur)}</span>&nbsp;&nbsp;<span style="${F}font-size:16px;font-weight:600;letter-spacing:1px;color:${LT};">${e(b.iban)}</span></div>`).join('')}
+  <div style="${F}font-size:13px;color:${MID};margin-top:6px;">Hesap sahibi: ${e(c.legalName||c.name||'')}</div>
 </td></tr></table></td></tr>
-<tr><td style="padding:18px 28px 26px;">
-  <p style="${F}font-size:12px;line-height:19px;color:#77766F;margin:0 0 16px;">Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bildirilen bakiye ile kayıtlarınız arasında fark varsa bu e-postayı yanıtlayarak bize bilgi veriniz.</p>
-  <p style="${F}font-size:14px;line-height:22px;color:#141414;margin:0;">Saygılarımızla,<br><b>${e(c.legalName||c.name||'')}</b></p>
+<tr><td style="padding:20px 30px 28px;">
+  <p style="${F}font-size:14px;line-height:21px;color:${MID};margin:0 0 18px;">Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bildirilen bakiye ile kayıtlarınız arasında fark varsa bu e-postayı yanıtlayarak bize bilgi veriniz.</p>
+  <p style="${F}font-size:17px;line-height:25px;color:${LT};margin:0;">Saygılarımızla,<br><b style="color:${W};">${e(c.legalName||c.name||'')}</b></p>
 </td></tr>
-<tr><td style="background:#141414;padding:14px 28px;"><div style="${F}font-size:10px;letter-spacing:1px;color:#8B8A82;">${e((c.legalName||c.name||'').toLocaleUpperCase('tr-TR'))} · <a href="https://godo.tr" style="color:#CFCEC7;text-decoration:none;">godo.tr</a></div></td></tr>
+<tr><td style="padding:16px 30px;border-top:1px solid ${LINE};"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="${D}font-size:8.5px;letter-spacing:2.4px;color:${MID};">GODO INDUSTRIAL AUTOMATION</td><td align="right" style="${D}font-size:8.5px;letter-spacing:2px;"><a href="https://godo.tr" style="color:${W};text-decoration:none;">GODO.TR</a></td></tr></table></td></tr>
+<tr><td style="padding:14px 30px 18px;border-top:1px solid ${LINE};" align="center"><div style="${D}font-size:8px;letter-spacing:2.2px;line-height:18px;color:${MID};">${BRANDS.map((b,i)=>`<span style="white-space:nowrap;">${i?'&nbsp;·&nbsp; ':''}${b}</span>`).join(' ')}</div></td></tr>
 </table></td></tr></table>`;
   const text = [upperCompanyName(x.partyName||''), toName?'Sayın '+toName+',':'', '', intro.replace(/<[^>]+>/g,''), '', ...x.overdue.map(i=>`${i.docNo}  fatura ${formatDate(i.date)}  vade ${formatDate(i.due)}  ${daysBetween(i.due, today)} gün  ${i.cur} ${fmt(i.remaining)}`), '',
     'Vadesi geçen: '+tl(x.overdueTL), 'Vadesi gelmemiş: '+tl(x.notDueTL), ...(x.adv>0.005?['Mahsup bekleyen ödemeniz: −'+tl(x.adv)]:[]), 'Toplam bakiyeniz: '+tl(x.totalTL), '',
