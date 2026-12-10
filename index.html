@@ -1235,6 +1235,7 @@ async function loadAll(){
   try{ const dd = await stGet('godo:despatch-defaults'); if(dd && dd.value) despatchDefaults = JSON.parse(dd.value)||{}; }catch(e){}
   try{ const pv = await stGet('godo:purchase-invoices'); if(pv && pv.value) purchaseInvoices = JSON.parse(pv.value); }catch(e){}
   try{ const av = await stGet('godo:adjustments'); if(av && av.value) adjustments = JSON.parse(av.value); }catch(e){}
+  try{ const dv = await stGet('godo:dunning-log'); if(dv && dv.value) dunningLog = JSON.parse(dv.value); }catch(e){}
   try{ const cm = await stGet('godo:cash-moves'); if(cm && cm.value) cashMoves = JSON.parse(cm.value); }catch(e){}
   try{ const fx = await stGet('godo:fx-rates'); if(fx && fx.value) fxRates = JSON.parse(fx.value); }catch(e){}
   try{ const as = await stGet('godo:acct-settings'); if(as && as.value) acctSettings = JSON.parse(as.value); }catch(e){}
@@ -1704,7 +1705,7 @@ function navGroups(){
     { key:'finans', label:'Finans', items:[
       { tab:'edocuments', label:'e-Belgeler', on: activeTab==='edocuments', n: edocNavCount() },
       { tab:'invoices', label:'Faturalar', on: activeTab==='invoices' },
-      { tab:'finance', label:'Alacak / Borç', on: activeTab==='finance' },
+      { tab:'finance', label:'Alacak / Borç', on: activeTab==='finance', n: dunningNavCount() },
       { tab:'bank', label:'Banka Hareketleri', on: activeTab==='bank' },
       { tab:'accounting', label:'Muhasebe', on: activeTab==='accounting' },
       { tab:'reports', label:'Raporlar', on: activeTab==='reports' } ]}
@@ -4346,8 +4347,128 @@ function cfNoTermCustomers(){
   return customers.filter(c=>{ const t = parseInt(c.paymentTermDays); return isNaN(t) && (open.has(c.id) || withOrders.has(String(c.id)) || c.stage==='Müşteri'); })
     .map(c=>({ c, open:open.get(c.id)||0 })).sort((a,b)=>b.open-a.open || String(a.c.name).localeCompare(String(b.c.name),'tr'));
 }
+/* ---- Alacak hatırlatma (vadesi geçen: 1., 7., 15. gün) ---- */
+const DUNNING_STAGES = [ { d:1, key:'d1', label:'1. gün — bilgilendirme' }, { d:7, key:'d7', label:'7. gün — hatırlatma' }, { d:15, key:'d15', label:'15. gün — ikinci hatırlatma' } ];
+let dunningLog = []; let dunningContacts = { at:0, map:{} }; let dunningBusy = false;
+async function saveDunningLog(){ await stSet('godo:dunning-log', JSON.stringify(dunningLog)); }
+function daysBetween(a, b){ return Math.round((new Date(b+'T12:00:00Z') - new Date(a+'T12:00:00Z'))/86400000); }
+// Bir faturanın bu aşama için gönderimi yapıldı mı / atlandı mı
+function dunningDone(itemId, stage){ return dunningLog.some(l=>l.stage===stage && (l.items||[]).includes(itemId)); }
+async function ensureDunningContacts(){
+  if(dunningContacts.at && Date.now()-dunningContacts.at < 120000) return false;
+  const map = {};
+  for(const q of quotesIndex){ if(!['Siparişe Dönüştü','Fatura Kesildi'].includes(q.status)) continue;
+    try{ const r = await stGet('godo:quote:'+q.id); if(!(r&&r.value)) continue; const b = JSON.parse(r.value), c = b.customer||{};
+      map[q.id] = { name:String(c.contactName||'').trim(), email:String(c.contactEmail||'').trim() }; }catch(e){} }
+  dunningContacts = { at:Date.now(), map }; return true;
+}
+function dunningRecipient(items){
+  // Önce en eski geciken faturanın siparişindeki ilgili kişi, yoksa diğer siparişler, yoksa cari kartındaki ilk e-posta
+  const sorted = items.slice().sort((a,b)=>(a.due||'').localeCompare(b.due||''));
+  for(const i of sorted){ const oid = i.obj && i.obj.orderId; const c = oid && dunningContacts.map[oid]; if(c && /@/.test(c.email)) return { name:c.name, email:c.email, src:'Sipariş '+(i.obj.orderNo||'') }; }
+  const cu = customers.find(x=>String(x.id)===String(items[0].partyKey));
+  const ct = cu && (cu.contacts||[]).find(x=>/@/.test(x.email||''));
+  if(ct) return { name:ct.name||'', email:ct.email, src:'Cari kartı' };
+  return { name:'', email:'', src:'' };
+}
+function dunningQueue(){
+  const today = todayStr(), byParty = new Map();
+  saleItems().forEach(i=>{ if(i.remaining<=0.005 || !i.due) return; const k = String(i.partyKey||i.partyName); if(!byParty.has(k)) byParty.set(k, []); byParty.get(k).push(i); });
+  const out = [];
+  byParty.forEach(items=>{
+    const overdue = items.filter(i=>i.due < today);
+    if(!overdue.length) return;
+    // Her geciken fatura için ulaştığı en yüksek aşama; henüz gönderilmemiş olanlar tetikler
+    let stage = null; const trig = [];
+    overdue.forEach(i=>{ const late = daysBetween(i.due, today); const st = DUNNING_STAGES.filter(s=>late>=s.d).pop(); if(st && !dunningDone(i.id, st.key)){ trig.push(i); if(!stage || st.d > stage.d) stage = st; } });
+    if(!stage) return;
+    const rate = i=>itemRate(i)||0;
+    const overdueTL = round2(overdue.reduce((t,i)=>t+i.remaining*rate(i),0)), notDueTL = round2(items.filter(i=>i.due>=today).reduce((t,i)=>t+i.remaining*rate(i),0));
+    const adv = cashMoves.filter(m=>m.kind==='in' && String(m.partyKey||'')===String(items[0].partyKey) && (m.currency||'₺')==='₺').reduce((t,m)=>t+(Number(m.unallocated)||0),0);
+    out.push({ key:String(items[0].partyKey), partyKey:items[0].partyKey, partyName:items[0].partyName, stage, trig, overdue:overdue.sort((a,b)=>(a.due||'').localeCompare(b.due||'')), items, overdueTL, notDueTL, adv:round2(adv), totalTL:round2(overdueTL+notDueTL-adv), maxLate:Math.max(...overdue.map(i=>daysBetween(i.due, today))), to:dunningRecipient(items) });
+  });
+  return out.sort((a,b)=>b.overdueTL-a.overdueTL);
+}
+function dunningNavCount(){ try{ return dunningQueue().length; }catch(e){ return 0; } }
+function dunningMail(x, toName){
+  const c = company||{}, today = todayStr(), e = escapeHtml, tl = n=>fmt(n)+' TL';
+  const sentBefore = dunningLog.some(l=>String(l.partyKey)===String(x.partyKey) && !l.skipped);
+  const intro = { d1:`${formatDate(today)} tarihi itibarıyla vadesi geçmiş <b>${tl(x.overdueTL)}</b> tutarında ödenmemiş bakiyeniz bulunmaktadır. Ödeme takvimi konusunda bilgi vermenizi rica ederiz.`,
+    d7:`${formatDate(today)} tarihi itibarıyla vadesi geçen <b>${tl(x.overdueTL)}</b> tutarındaki ödemeniz henüz tarafımıza ulaşmamıştır. Ödemenizi en kısa sürede yapmanızı ya da ödeme tarihini bildirmenizi rica ederiz.`,
+    d15:`${sentBefore?'Daha önce bilgilendirdiğimiz, vadesi geçen':'Vadesi geçen'} <b>${tl(x.overdueTL)}</b> tutarındaki ödemeniz ${formatDate(today)} itibarıyla hâlâ açık görünmektedir. Vadesinde yapılmayan ödemelere yasal gecikme faizi uygulanacağını hatırlatır, ödemenizi en kısa sürede yapmanızı rica ederiz.` }[x.stage.key];
+  const subject = `${c.legalName||c.name||'Godo'} — Vadesi geçen ödeme bildirimi (${formatDate(today)})`;
+  const row = i=>`<tr><td style="padding:6px 8px;border-bottom:1px solid #e5e5e5;font-family:monospace;">${e(i.docNo||'')}</td><td style="padding:6px 8px;border-bottom:1px solid #e5e5e5;">${formatDate(i.date)}</td><td style="padding:6px 8px;border-bottom:1px solid #e5e5e5;">${formatDate(i.due)}</td><td style="padding:6px 8px;border-bottom:1px solid #e5e5e5;text-align:right;">${daysBetween(i.due, today)} gün</td><td style="padding:6px 8px;border-bottom:1px solid #e5e5e5;text-align:right;white-space:nowrap;">${i.cur} ${fmt(i.remaining)}</td></tr>`;
+  const html = `<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#141414;max-width:680px;">
+<div style="border-bottom:2px solid #141414;padding-bottom:8px;margin-bottom:16px;"><span style="font-weight:800;font-size:22px;letter-spacing:2px;">GODO</span><div style="font-size:9px;letter-spacing:1.5px;color:#666;">${e(c.tagline||'GLOBAL OPTIMIZATION | DIGITAL OPERATION')}</div></div>
+<p><b>${e(upperCompanyName(x.partyName||''))}</b>${toName?'<br>Sayın '+e(toName)+',':''}</p>
+<p>${intro}</p>
+<table style="border-collapse:collapse;width:100%;font-size:13px;margin:12px 0;"><thead><tr style="text-align:left;color:#555;font-size:11px;text-transform:uppercase;"><th style="padding:6px 8px;border-bottom:2px solid #141414;">Fatura no</th><th style="padding:6px 8px;border-bottom:2px solid #141414;">Fatura tarihi</th><th style="padding:6px 8px;border-bottom:2px solid #141414;">Vade</th><th style="padding:6px 8px;border-bottom:2px solid #141414;text-align:right;">Gecikme</th><th style="padding:6px 8px;border-bottom:2px solid #141414;text-align:right;">Kalan</th></tr></thead><tbody>${x.overdue.map(row).join('')}</tbody></table>
+<table style="border-collapse:collapse;font-size:13px;margin:6px 0 16px;"><tr><td style="padding:4px 14px 4px 0;">Vadesi geçen ödeme tutarı</td><td style="padding:4px 0;text-align:right;font-weight:bold;color:#b42318;">${tl(x.overdueTL)}</td></tr>
+<tr><td style="padding:4px 14px 4px 0;">Vadesi gelmemiş bakiye</td><td style="padding:4px 0;text-align:right;">${tl(x.notDueTL)}</td></tr>${x.adv>0.005?`<tr><td style="padding:4px 14px 4px 0;">Mahsup bekleyen ödemeniz</td><td style="padding:4px 0;text-align:right;">−${tl(x.adv)}</td></tr>`:''}
+<tr><td style="padding:6px 14px 4px 0;border-top:1px solid #141414;font-weight:bold;">Toplam bakiyeniz</td><td style="padding:6px 0 4px;border-top:1px solid #141414;text-align:right;font-weight:bold;">${tl(x.totalTL)}</td></tr></table>
+<p style="font-size:13px;"><b>Ödeme yapabileceğiniz hesaplarımız</b> (hesap sahibi: ${e(c.legalName||c.name||'')})<br>${PROFORMA_BANKS.map(b=>e(b.bank)+' ('+e(b.cur)+'): <span style="font-family:monospace;">'+e(b.iban)+'</span>').join('<br>')}</p>
+<p style="font-size:12px;color:#555;">Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bildirilen bakiye ile kayıtlarınız arasında fark varsa lütfen bize bilgi veriniz.</p>
+<p>Saygılarımızla,<br><b>${e(c.contactName||'Furkan Özbent')}</b><br>${e(c.legalName||c.name||'')}${c.phone?'<br>'+e(c.phone):''}${c.email?'<br>'+e(c.email):''}</p></div>`;
+  const text = [upperCompanyName(x.partyName||''), toName?'Sayın '+toName+',':'', '', intro.replace(/<[^>]+>/g,''), '', ...x.overdue.map(i=>`${i.docNo}  fatura ${formatDate(i.date)}  vade ${formatDate(i.due)}  ${daysBetween(i.due, today)} gün  ${i.cur} ${fmt(i.remaining)}`), '',
+    'Vadesi geçen: '+tl(x.overdueTL), 'Vadesi gelmemiş: '+tl(x.notDueTL), ...(x.adv>0.005?['Mahsup bekleyen ödemeniz: −'+tl(x.adv)]:[]), 'Toplam bakiyeniz: '+tl(x.totalTL), '',
+    'Hesaplarımız ('+(c.legalName||c.name||'')+'):', ...PROFORMA_BANKS.map(b=>b.bank+' ('+b.cur+'): '+b.iban), '', 'Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bakiye farkı varsa lütfen bilgi veriniz.', '', 'Saygılarımızla,', c.contactName||'Furkan Özbent', c.legalName||c.name||''].join('\n');
+  return { subject, html, text };
+}
+let dunningOpen = null;
+function renderDunningPage(){
+  const Q = dunningQueue(), recent = dunningLog.slice().sort((a,b)=>(b.at||'').localeCompare(a.at||'')).slice(0,30);
+  if(!dunningContacts.at) ensureDunningContacts().then(ch=>{ if(ch && activeTab==='finance' && financeView==='dunning') render(); });
+  return `
+  <div class="panel" style="max-width:1160px;">
+    <div class="subhead-row" style="margin-bottom:4px;"><h2 style="margin:0;">Alacak Hatırlatmaları</h2><div style="display:flex;gap:8px;align-items:center;">${financePills()}</div></div>
+    <p class="hint">Vadesi geçen faturası olan müşteriler gecikmenin 1., 7. ve 15. gününde buraya düşer. Kontrol edip onayladığında mail ${escapeHtml((company&&company.email)||'furkan.ozbent@godo.tr')} adresinden siparişteki ilgili kişiye gider. Aynı faturaya aynı aşama için ikinci kez mail gitmez.</p>
+    ${Q.length ? Q.map(x=>{ const open = dunningOpen===x.key, m = dunningMail(x, x.to.name);
+      return `<div class="edoc-task" style="border:1px solid var(--hairline-strong);border-radius:4px;padding:12px 14px;margin:10px 0;">
+        <div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap;">
+          <div><b>${escapeHtml(upperCompanyName(x.partyName||''))}</b><div style="font-size:11.5px;color:var(--gray-500);margin-top:2px;">${escapeHtml(x.stage.label)} · ${x.overdue.length} fatura · en eski ${x.maxLate} gün gecikmiş</div></div>
+          <div style="text-align:right;"><div class="mono" style="font-weight:700;color:var(--danger);">${fmtTL(x.overdueTL)}</div><div style="font-size:11px;color:var(--gray-500);">toplam bakiye ${fmtTL(x.totalTL)}</div></div>
+        </div>
+        <div class="grid3" style="margin-top:10px;align-items:end;">
+          <div class="field" style="grid-column:span 2;margin:0;"><label>Alıcı ${x.to.src?'<span style="text-transform:none;color:var(--gray-500);">('+escapeHtml(x.to.src)+')</span>':''}</label><input data-dn-to="${escapeAttr(x.key)}" value="${escapeAttr(x.to.email)}" placeholder="${dunningContacts.at?'e-posta yok — yaz':'yükleniyor…'}"></div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+            <button class="btn btn-ghost" data-dn-view="${escapeAttr(x.key)}" style="padding:7px 12px;font-size:11.5px;">${open?'Önizlemeyi kapat':'Önizle'}</button>
+            <button class="btn btn-ghost" data-dn-skip="${escapeAttr(x.key)}" style="padding:7px 12px;font-size:11.5px;">Atla</button>
+            <button class="btn btn-primary" data-dn-send="${escapeAttr(x.key)}" style="padding:7px 12px;font-size:11.5px;" ${dunningBusy?'disabled':''}>Gönder</button>
+          </div>
+        </div>
+        ${open?`<div style="margin-top:12px;border-top:1px solid var(--hairline);padding-top:10px;"><div style="font-size:12px;margin-bottom:6px;"><b>Konu:</b> ${escapeHtml(m.subject)}</div><iframe sandbox="" style="width:100%;height:520px;border:1px solid var(--hairline-strong);background:#fff;" srcdoc="${escapeAttr('<!DOCTYPE html><html><body style=\"margin:16px;\">'+m.html+'</body></html>')}"></iframe>
+          <div style="margin-top:8px;"><span data-dn-mailto="${escapeAttr(x.key)}" class="link-btn" style="cursor:pointer;">Mail uygulamasında aç (düz metin)</span></div></div>`:''}
+      </div>`; }).join('') : '<p class="hint" style="margin-top:14px;">Şu an hatırlatma gerektiren müşteri yok.</p>'}
+    ${recent.length?`<div class="subhead" style="margin-top:26px;">Son gönderimler</div><table class="items-table"><thead><tr><th>Tarih</th><th>Müşteri</th><th>Aşama</th><th>Alıcı</th><th class="num">Vadesi geçen</th><th>Durum</th></tr></thead><tbody>
+      ${recent.map(l=>`<tr><td class="mono" style="font-size:12px;">${escapeHtml((l.at||'').slice(0,16).replace('T',' '))}</td><td style="font-size:12px;">${escapeHtml(upperCompanyName(l.partyName||''))}</td><td style="font-size:12px;">${escapeHtml((DUNNING_STAGES.find(s=>s.key===l.stage)||{}).label||l.stage)}</td><td style="font-size:12px;">${escapeHtml(l.to||'—')}</td><td class="num mono" style="font-size:12px;">${fmtTL(l.overdueTL||0)}</td><td style="font-size:11px;font-weight:700;">${l.skipped?'ATLANDI':l.via==='mailto'?'MAİL UYGULAMASI':'GÖNDERİLDİ'}</td></tr>`).join('')}
+    </tbody></table>`:''}
+  </div>`;
+}
+function attachDunningHandlers(){
+  const Q = dunningQueue(), find = k=>Q.find(x=>x.key===k), toOf = k=>{ const i = document.querySelector(`[data-dn-to="${CSS.escape(k)}"]`); return i ? i.value.trim() : ''; };
+  const log = async (x, extra)=>{ dunningLog.push({ id:crypto.randomUUID(), at:new Date().toISOString(), partyKey:x.partyKey, partyName:x.partyName, stage:x.stage.key, items:x.trig.map(i=>i.id), overdueTL:x.overdueTL, ...extra }); await saveDunningLog(); };
+  document.querySelectorAll('[data-dn-view]').forEach(el=>{ el.onclick = ()=>{ dunningOpen = dunningOpen===el.dataset.dnView ? null : el.dataset.dnView; render(); }; });
+  document.querySelectorAll('[data-dn-skip]').forEach(el=>{ el.onclick = async ()=>{ const x = find(el.dataset.dnSkip); if(!x) return; if(!confirm(upperCompanyName(x.partyName)+' için bu aşama atlansın mı? (Sonraki aşamada tekrar düşer)')) return; await log(x, { skipped:true }); render(); }; });
+  document.querySelectorAll('[data-dn-mailto]').forEach(el=>{ el.onclick = async ()=>{ const x = find(el.dataset.dnMailto); if(!x) return; const to = toOf(x.key), m = dunningMail(x, x.to.name);
+    window.location.href = 'mailto:'+encodeURIComponent(to)+'?subject='+encodeURIComponent(m.subject)+'&body='+encodeURIComponent(m.text);
+    if(confirm('Maili mail uygulamasından gönderdin mi? "Tamam" dersen gönderildi olarak işaretlenir.')){ await log(x, { to, via:'mailto' }); render(); } }; });
+  document.querySelectorAll('[data-dn-send]').forEach(el=>{ el.onclick = async ()=>{
+    const x = find(el.dataset.dnSend); if(!x) return; const to = toOf(x.key);
+    if(!/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(to)){ alert('Geçerli bir alıcı e-posta adresi yaz.'); return; }
+    const m = dunningMail(x, x.to.name);
+    if(!confirm(upperCompanyName(x.partyName)+' — '+to+'\n\n"'+m.subject+'"\n\nVadesi geçen: '+fmtTL(x.overdueTL)+'\n\nMail gönderilsin mi?')) return;
+    dunningBusy = true; render();
+    try{
+      const { data, error } = await (await ensureFreshSession(), sb.functions).invoke('dunning-send', { body:{ to, subject:m.subject, html:m.html, text:m.text } });
+      if(!data || !data.ok) throw new Error((data&&data.error)||(error&&error.message)||'Gönderilemedi');
+      await log(x, { to, via:'gmail', messageId:data.id||'' });
+      alert('Gönderildi: '+to);
+    }catch(e){ alert('Mail gönderilemedi: '+e.message+'\n\nGmail bağlantısı kopuksa "Önizle" altındaki "Mail uygulamasında aç" ile gönderebilirsin.'); }
+    dunningBusy = false; render();
+  }; });
+}
 function financePills(){
-  return `<span class="version-pill ${financeView==='receivable'?'active':''}" data-fin-view="receivable">Alacaklar</span><span class="version-pill ${financeView==='payable'?'active':''}" data-fin-view="payable">Borçlar</span><span class="version-pill ${financeView==='cashflow'?'active':''}" data-fin-view="cashflow">Nakit Akışı</span>`;
+  return `<span class="version-pill ${financeView==='receivable'?'active':''}" data-fin-view="receivable">Alacaklar</span><span class="version-pill ${financeView==='payable'?'active':''}" data-fin-view="payable">Borçlar</span><span class="version-pill ${financeView==='cashflow'?'active':''}" data-fin-view="cashflow">Nakit Akışı</span><span class="version-pill ${financeView==='dunning'?'active':''}" data-fin-view="dunning">Hatırlatmalar${(()=>{ const n = dunningNavCount(); return n?' <span class="nav-badge">'+n+'</span>':''; })()}</span>`;
 }
 function renderCashflowPage(){
   const M = cashflowModel(), cfg = M.cfg, noTerm = cfNoTermCustomers();
@@ -4424,6 +4545,7 @@ function attachCashflowHandlers(){
 }
 function renderFinancePage(){
   if(financeView==='cashflow') return renderCashflowPage();
+  if(financeView==='dunning') return renderDunningPage();
   const kind = financeView==='payable' ? 'purchase' : 'sale';
   const items = kind==='sale' ? saleItems() : purchaseItems();
   const groups = groupParties(items);
@@ -4479,6 +4601,7 @@ function attachFinanceHandlers(){
   if(financeView==='payable' && !eDocumentRows.length && !attachFinanceHandlers.edocTried){ attachFinanceHandlers.edocTried=true; Promise.resolve(loadEDocumentCenter()).then(()=>{ if(activeTab==='finance') render(); }).catch(()=>{}); }
   document.querySelectorAll('[data-fin-view]').forEach(el=>{ el.onclick = ()=>{ financeView = el.dataset.finView; render(); }; });
   if(financeView==='cashflow') attachCashflowHandlers();
+  if(financeView==='dunning') attachDunningHandlers();
   document.querySelectorAll('[data-cash-new]').forEach(el=>{ el.onclick = ()=>openCashMoveModal(el.dataset.cashNew); });
   document.querySelectorAll('[data-go-bank]').forEach(el=>{ el.onclick = ()=>{ activeTab='bank'; render(); }; });
   document.querySelectorAll('[data-bulk]').forEach(el=>{ el.onclick = ()=>{ const [k, key] = el.dataset.bulk.split('|'); openBulkPaymentModal(k, key); }; });
