@@ -4408,10 +4408,10 @@ function dunningMail(x, toName){
 <tr><td style="padding:6px 14px 4px 0;border-top:1px solid #141414;font-weight:bold;">Toplam bakiyeniz</td><td style="padding:6px 0 4px;border-top:1px solid #141414;text-align:right;font-weight:bold;">${tl(x.totalTL)}</td></tr></table>
 <p style="font-size:13px;"><b>Ödeme yapabileceğiniz hesaplarımız</b> (hesap sahibi: ${e(c.legalName||c.name||'')})<br>${PROFORMA_BANKS.map(b=>e(b.bank)+' ('+e(b.cur)+'): <span style="font-family:monospace;">'+e(b.iban)+'</span>').join('<br>')}</p>
 <p style="font-size:12px;color:#555;">Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bildirilen bakiye ile kayıtlarınız arasında fark varsa lütfen bize bilgi veriniz.</p>
-<p>Saygılarımızla,<br><b>Muhasebe Sorumlusu</b><br>${e(c.legalName||c.name||'')}${c.phone?'<br>'+e(c.phone):''}<br>muhasebe@godo.tr</p></div>`;
+<p>Saygılarımızla,<br>${e(c.legalName||c.name||'')}</p></div>`;
   const text = [upperCompanyName(x.partyName||''), toName?'Sayın '+toName+',':'', '', intro.replace(/<[^>]+>/g,''), '', ...x.overdue.map(i=>`${i.docNo}  fatura ${formatDate(i.date)}  vade ${formatDate(i.due)}  ${daysBetween(i.due, today)} gün  ${i.cur} ${fmt(i.remaining)}`), '',
     'Vadesi geçen: '+tl(x.overdueTL), 'Vadesi gelmemiş: '+tl(x.notDueTL), ...(x.adv>0.005?['Mahsup bekleyen ödemeniz: −'+tl(x.adv)]:[]), 'Toplam bakiyeniz: '+tl(x.totalTL), '',
-    'Hesaplarımız ('+(c.legalName||c.name||'')+'):', ...PROFORMA_BANKS.map(b=>b.bank+' ('+b.cur+'): '+b.iban), '', 'Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bakiye farkı varsa lütfen bilgi veriniz.', '', 'Saygılarımızla,', 'Muhasebe Sorumlusu', c.legalName||c.name||'', 'muhasebe@godo.tr'].join('\n');
+    'Hesaplarımız ('+(c.legalName||c.name||'')+'):', ...PROFORMA_BANKS.map(b=>b.bank+' ('+b.cur+'): '+b.iban), '', 'Ödeme yaptıysanız bu bildirimi dikkate almayınız. Bakiye farkı varsa lütfen bilgi veriniz.', '', 'Saygılarımızla,', c.legalName||c.name||''].join('\n');
   return { subject, html, text };
 }
 let dunningOpen = null;
@@ -4429,15 +4429,14 @@ function renderDunningPage(){
           <div style="text-align:right;"><div class="mono" style="font-weight:700;color:var(--danger);">${fmtTL(x.overdueTL)}</div><div style="font-size:11px;color:var(--gray-500);">toplam bakiye ${fmtTL(x.totalTL)}</div></div>
         </div>
         <div class="grid3" style="margin-top:10px;align-items:end;">
-          <div class="field" style="grid-column:span 2;margin:0;"><label>Alıcı ${x.to.src?'<span style="text-transform:none;color:var(--gray-500);">('+escapeHtml(x.to.src)+')</span>':''}</label><input data-dn-to="${escapeAttr(x.key)}" value="${escapeAttr(x.to.email)}" placeholder="${dunningContacts.at?'e-posta yok — yaz':'yükleniyor…'}"></div>
+          <div class="field" style="grid-column:span 2;margin:0;"><label>Alıcı ${x.to.src?'<span style="text-transform:none;color:var(--gray-500);">('+escapeHtml(x.to.src)+')</span>':''}</label><input data-dn-to="${escapeAttr(x.key)}" value="${escapeAttr(x.to.email)}" placeholder="${dunningContacts.at?'e-posta yok — yaz':'yükleniyor…'}" style="${x.to.email?'':'border-color:var(--danger);'}"></div>
           <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
             <button class="btn btn-ghost" data-dn-view="${escapeAttr(x.key)}" style="padding:7px 12px;font-size:11.5px;">${open?'Önizlemeyi kapat':'Önizle'}</button>
             <button class="btn btn-ghost" data-dn-skip="${escapeAttr(x.key)}" style="padding:7px 12px;font-size:11.5px;">Atla</button>
-            <button class="btn btn-primary" data-dn-send="${escapeAttr(x.key)}" style="padding:7px 12px;font-size:11.5px;" ${dunningBusy?'disabled':''}>Gönder</button>
+            <button class="btn btn-primary" data-dn-send="${escapeAttr(x.key)}" style="padding:7px 12px;font-size:11.5px;" ${dunningBusy?'disabled':''} title="muhasebe@godo.tr adresinden gönderilir, furkan.ozbent@godo.tr CC">Gönder</button>
           </div>
         </div>
-        ${open?`<div style="margin-top:12px;border-top:1px solid var(--hairline);padding-top:10px;"><div style="font-size:12px;margin-bottom:6px;"><b>Konu:</b> ${escapeHtml(m.subject)}</div><iframe sandbox="" style="width:100%;height:520px;border:1px solid var(--hairline-strong);background:#fff;" srcdoc="${escapeAttr('<!DOCTYPE html><html><body style=\"margin:16px;\">'+m.html+'</body></html>')}"></iframe>
-          <div style="margin-top:8px;"><span data-dn-mailto="${escapeAttr(x.key)}" class="link-btn" style="cursor:pointer;">Mail uygulamasında aç (düz metin)</span></div></div>`:''}
+        ${open?`<div style="margin-top:12px;border-top:1px solid var(--hairline);padding-top:10px;"><div style="font-size:12px;margin-bottom:6px;"><b>Konu:</b> ${escapeHtml(m.subject)}</div><iframe sandbox="" style="width:100%;height:520px;border:1px solid var(--hairline-strong);background:#fff;" srcdoc="${escapeAttr('<!DOCTYPE html><html><body style=\"margin:16px;\">'+m.html+'</body></html>')}"></iframe></div>`:''}
       </div>`; }).join('') : '<p class="hint" style="margin-top:14px;">Şu an hatırlatma gerektiren müşteri yok.</p>'}
     ${recent.length?`<div class="subhead" style="margin-top:26px;">Son gönderimler</div><table class="items-table"><thead><tr><th>Tarih</th><th>Müşteri</th><th>Aşama</th><th>Alıcı</th><th class="num">Vadesi geçen</th><th>Durum</th></tr></thead><tbody>
       ${recent.map(l=>`<tr><td class="mono" style="font-size:12px;">${escapeHtml((l.at||'').slice(0,16).replace('T',' '))}</td><td style="font-size:12px;">${escapeHtml(upperCompanyName(l.partyName||''))}</td><td style="font-size:12px;">${escapeHtml((DUNNING_STAGES.find(s=>s.key===l.stage)||{}).label||l.stage)}</td><td style="font-size:12px;">${escapeHtml(l.to||'—')}</td><td class="num mono" style="font-size:12px;">${fmtTL(l.overdueTL||0)}</td><td style="font-size:11px;font-weight:700;">${l.skipped?'ATLANDI':l.via==='mailto'?'MAİL UYGULAMASI':'GÖNDERİLDİ'}</td></tr>`).join('')}
@@ -4463,7 +4462,7 @@ function attachDunningHandlers(){
       if(!data || !data.ok) throw new Error((data&&data.error)||(error&&error.message)||'Gönderilemedi');
       await log(x, { to, via:'gmail', messageId:data.id||'' });
       alert('Gönderildi: '+to);
-    }catch(e){ alert('Mail gönderilemedi: '+e.message+'\n\nGmail bağlantısı kopuksa "Önizle" altındaki "Mail uygulamasında aç" ile gönderebilirsin.'); }
+    }catch(e){ alert('Mail gönderilemedi: '+e.message); }
     dunningBusy = false; render();
   }; });
 }
