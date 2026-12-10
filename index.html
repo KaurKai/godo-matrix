@@ -4432,6 +4432,7 @@ function renderDunningPage(){
           <div class="field" style="grid-column:span 2;margin:0;"><label>Alıcı ${x.to.src?'<span style="text-transform:none;color:var(--gray-500);">('+escapeHtml(x.to.src)+')</span>':''}</label><input data-dn-to="${escapeAttr(x.key)}" value="${escapeAttr(x.to.email)}" placeholder="${dunningContacts.at?'e-posta yok — yaz':'yükleniyor…'}" style="${x.to.email?'':'border-color:var(--danger);'}"></div>
           <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
             <button class="btn btn-ghost" data-dn-view="${escapeAttr(x.key)}" style="padding:7px 12px;font-size:11.5px;">${open?'Önizlemeyi kapat':'Önizle'}</button>
+            <button class="btn btn-ghost" data-dn-test="${escapeAttr(x.key)}" style="padding:7px 12px;font-size:11.5px;" ${dunningBusy?'disabled':''} title="Bu mektubu sadece furkan.ozbent@godo.tr adresine gönderir; müşteriye gitmez, kayıt tutulmaz">Bana test gönder</button>
             <button class="btn btn-ghost" data-dn-skip="${escapeAttr(x.key)}" style="padding:7px 12px;font-size:11.5px;">Atla</button>
             <button class="btn btn-primary" data-dn-send="${escapeAttr(x.key)}" style="padding:7px 12px;font-size:11.5px;" ${dunningBusy?'disabled':''} title="muhasebe@godo.tr adresinden gönderilir, furkan.ozbent@godo.tr CC">Gönder</button>
           </div>
@@ -4451,6 +4452,16 @@ function attachDunningHandlers(){
   document.querySelectorAll('[data-dn-mailto]').forEach(el=>{ el.onclick = async ()=>{ const x = find(el.dataset.dnMailto); if(!x) return; const to = toOf(x.key), m = dunningMail(x, x.to.name);
     window.location.href = 'mailto:'+encodeURIComponent(to)+'?cc='+encodeURIComponent('furkan.ozbent@godo.tr')+'&subject='+encodeURIComponent(m.subject)+'&body='+encodeURIComponent(m.text);
     if(confirm('Maili mail uygulamasından gönderdin mi? "Tamam" dersen gönderildi olarak işaretlenir.')){ await log(x, { to, via:'mailto' }); render(); } }; });
+  document.querySelectorAll('[data-dn-test]').forEach(el=>{ el.onclick = async ()=>{
+    const x = find(el.dataset.dnTest); if(!x) return; const m = dunningMail(x, x.to.name);
+    dunningBusy = true; render();
+    try{
+      const { data, error } = await (await ensureFreshSession(), sb.functions).invoke('dunning-send', { body:{ to:'furkan.ozbent@godo.tr', subject:'[TEST] '+m.subject, html:m.html, text:m.text } });
+      if(!data || !data.ok) throw new Error((data&&data.error)||(error&&error.message)||'Gönderilemedi');
+      alert('Test maili furkan.ozbent@godo.tr adresine gönderildi. Müşteriye bir şey gitmedi.');
+    }catch(e){ alert('Test gönderilemedi: '+e.message); }
+    dunningBusy = false; render();
+  }; });
   document.querySelectorAll('[data-dn-send]').forEach(el=>{ el.onclick = async ()=>{
     const x = find(el.dataset.dnSend); if(!x) return; const to = toOf(x.key);
     if(!/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(to)){ alert('Geçerli bir alıcı e-posta adresi yaz.'); return; }
