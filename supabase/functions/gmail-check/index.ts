@@ -141,7 +141,7 @@ function rejectionByRule(item: IntakeItem, supplierEmails: Set<string>) {
   if (/^(?:no[._-]?reply|do[._-]?not[._-]?reply|mailer-daemon|postmaster)(?:[+._-][^@]*)?@/.test(sender) ||
       /@(?:accounts\.google\.com|workspace\.google\.com|accountprotection\.microsoft\.com)$/.test(sender))
     return reject("notification", "Gönderen adresi otomatik sistem bildirimine ait.");
-  if (item.mailingList && /\b(?:bülten|newsletter|kampanya|campaign|unsubscribe|abonelikten çık)\b/i.test(subject + "\n" + current))
+  if (item.mailingList && /(?<![\p{L}\p{N}])(?:bülten(?:i|ler|leri)?|newsletter|kampanya(?:sı|lar|ları)?|campaign|unsubscribe|abonelikten çık)(?![\p{L}\p{N}])/iu.test(subject + "\n" + current))
     return reject("marketing", "Posta listesi üstbilgisi ve bülten veya kampanya ibaresi var.");
   if (/\b(?:rfq|please (?:quote|provide (?:a |your )?quote)|request for quotation|quote request|teklif talebi|fiyat talebi|(?:fiyat|teklif)(?:ınızı|inizi)?\s+(?:verebilir|gönderebilir|iletebilir|alabilir)|teklifinizi rica|fiyatınızı rica)\b/iu.test(subject + "\n" + current))
     return null;
@@ -288,11 +288,34 @@ function mergeIntake(previous: Record<string, unknown>[], incoming: Record<strin
   return [...byMessage.values()].filter((item) => Date.parse(String(item.date || "")) >= cutoff)
     .sort((a, b) => Date.parse(String(b.date || "")) - Date.parse(String(a.date || ""))).slice(0, MAX_ITEMS);
 }
-async function saveIntake(admin: ReturnType<typeof createClient>, userId: string, items: Record<string, unknown>[], seen: Record<string, string>) {
-  const value = JSON.stringify({ checkedAt: new Date().toISOString(), items, seen });
-  const { error } = await admin.from("kv_store").upsert({ user_id: userId, key: KEY, value }, { onConflict: "user_id,key" });
-  if (error) throw new Error("Gmail talepleri Matrix'e kaydedilemedi: " + error.message);
+type IntakeState = { checkedAt?: string; items?: IntakeItem[]; seen?: Record<string, string> };
+
+async function readIntake(admin: ReturnType<typeof createClient>, userId: string) {
+  const { data: row, error } = await admin.from("kv_store").select("value,updated_at").eq("user_id", userId).eq("key", KEY).maybeSingle();
+  if (error) throw new Error("Gelen kutusu durumu okunamadı: " + error.message);
+  return { row, state: JSON.parse(row?.value || "{}") as IntakeState };
 }
+
+async function updateIntake(admin: ReturnType<typeof createClient>, userId: string, change: (current: IntakeState) => IntakeState) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const { row, state } = await readIntake(admin, userId);
+    const next = change(state);
+    if (next === state) return state;
+    const value = JSON.stringify(next);
+    if (row) {
+      const { data, error } = await admin.from("kv_store").update({ value }).eq("user_id", userId).eq("key", KEY)
+        .eq("updated_at", row.updated_at).select("updated_at");
+      if (error) throw new Error("Gmail talepleri Matrix'e kaydedilemedi: " + error.message);
+      if (data?.length) return next;
+    } else {
+      const { error } = await admin.from("kv_store").insert({ user_id: userId, key: KEY, value });
+      if (!error) return next;
+      if (error.code !== "23505") throw new Error("Gmail talepleri Matrix'e kaydedilemedi: " + error.message);
+    }
+  }
+  throw new Error("Gmail talepleri eşzamanlı olarak güncellendi. Tarama tekrar denenebilir.");
+}
+
 async function getIdentity(req: Request, admin: ReturnType<typeof createClient>) {
   const cronSecret = env("GMAIL_MONITOR_CRON_SECRET");
   const supplied = req.headers.get("x-godo-cron-secret") || "";
@@ -325,21 +348,42 @@ Deno.serve(async (req: Request) => {
       throw new Error("Gmail okuma ayarları eksik. GMAIL_REFRESH_TOKEN_READ secret gerekli.");
     const admin = createClient(env("SUPABASE_URL"), adminKey(), { auth: { persistSession: false } });
     const identity = await getIdentity(req, admin);
-    const { data: row, error } = await admin.from("kv_store").select("value").eq("user_id", identity.userId).eq("key", KEY).maybeSingle();
-    if (error) throw new Error("Gelen kutusu durumu okunamadı: " + error.message);
-    const stored = row?.value ? JSON.parse(row.value) : {};
-    const previous = (stored.items || []) as Record<string, unknown>[];
-    const lastAt = Date.parse(String(stored.checkedAt || "")) || 0;
+    const { state: stored } = await readIntake(admin, identity.userId);
+    const lastAt = Date.parse(stored.checkedAt || "") || 0;
     if (!identity.cron && Date.now() - lastAt < APP_MIN_INTERVAL_MS)
-      return reply({ ok: true, checkedAt: stored.checkedAt, found: 0, items: previous, cached: true }, 200, origin);
+      return reply({ ok: true, checkedAt: stored.checkedAt, found: 0, items: stored.items || [], cached: true, agent: !!AI_KEY }, 200, origin);
     const token = await googleAccessToken();
-    const scan = await scanInbox(token, (stored.seen || {}) as Record<string, string>);
-    const items = mergeIntake(previous, scan.found);
-    const rejectedByRules = applyRejectionRules(items, await supplierContacts(admin, identity.userId));
-    await saveIntake(admin, identity.userId, items, scan.seen);
-    const analyzed = await runAgent(token, items);
-    if (analyzed || items.some((i) => i.aiError)) await saveIntake(admin, identity.userId, items, scan.seen);
-    return reply({ ok: true, checkedAt: new Date().toISOString(), found: scan.found.length, pending: scan.pending, rejectedByRules, analyzed, agent: !!AI_KEY, items }, 200, origin);
+    const scan = await scanInbox(token, stored.seen || {});
+    const suppliers = await supplierContacts(admin, identity.userId);
+    const checkedAt = new Date().toISOString();
+    let rejectedByRules = 0;
+    const scanned = await updateIntake(admin, identity.userId, (current) => {
+      if (current.checkedAt !== stored.checkedAt && current.checkedAt) return current;
+      const items = mergeIntake(current.items || [], scan.found);
+      rejectedByRules = applyRejectionRules(items, suppliers);
+      return { ...current, checkedAt, items, seen: scan.seen };
+    });
+    if (scanned.checkedAt !== checkedAt)
+      return reply({ ok: true, checkedAt: scanned.checkedAt, found: 0, items: scanned.items || [], cached: true, agent: !!AI_KEY }, 200, origin);
+
+    const analyzedItems = (scanned.items || []).map((item) => ({ ...item }));
+    const analyzed = await runAgent(token, analyzedItems);
+    const updates = new Map(analyzedItems.filter((item, i) => item.ai !== scanned.items?.[i]?.ai || item.aiTries !== scanned.items?.[i]?.aiTries)
+      .map((item) => [item.messageId, item]));
+    const result = updates.size ? await updateIntake(admin, identity.userId, (current) => ({
+      ...current,
+      items: (current.items || []).map((item) => {
+        const analysis = updates.get(item.messageId);
+        if (!analysis || item.status !== "new" || item.quoteId || item.ai || (!analysis.ai && Number(item.aiTries || 0) >= Number(analysis.aiTries || 0))) return item;
+        if (analysis.ai) {
+          const updated: IntakeItem = { ...item, ai: analysis.ai };
+          delete updated.aiError;
+          return updated;
+        }
+        return { ...item, aiTries: analysis.aiTries, aiError: analysis.aiError };
+      }),
+    })) : scanned;
+    return reply({ ok: true, checkedAt: result.checkedAt, found: scan.found.length, pending: scan.pending, rejectedByRules, analyzed, agent: !!AI_KEY, items: result.items || [] }, 200, origin);
   } catch (error) {
     return reply({ ok: false, error: error instanceof Error ? error.message : "Gmail kontrolü başarısız." }, 400, origin);
   }
